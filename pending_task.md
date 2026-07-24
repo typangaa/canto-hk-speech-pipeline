@@ -510,6 +510,32 @@ the prior 2026-07-17 update; see Done section for what actually landed and when.
   17/17 PASS. Spot-checked the original example: agreement 0.95 → 1.0, `best_text`
   unchanged ("X" uppercase preserved).
 
+### T36. Upgrade `canto-hk-g2p` 2.3.0 → 2.4.2 (唔/滴 tone fix + currency-counter parsing + 離合詞 compounds) + corpus-wide g2p reprocess — done 2026-07-24
+- **What**: owner had already updated the upstream `~/Documents/canto-g2p` source repo
+  to v2.4.2 (HEAD `e810d51`, tag match, clean tree) — three genuine content fixes since
+  v2.3.0: v2.4.0 resolves 離合詞/separable-verb-object compounds split by aspect markers,
+  v2.4.1 reads postfix currency counters (蚊/圓/元/毫/仙) as cardinal not year, v2.4.2
+  corrects 唔/滴 mis-tagged tone entries via `oral_hk.tsv`. Same "genuine content fix →
+  immediate corpus-wide reprocess" treatment as T32.
+- **Install**: `maturin build --release -m Cargo.toml` in the source repo →
+  `canto_hk_g2p-2.4.2-cp38-abi3-manylinux_2_34_x86_64.whl`, then `uv pip install <wheel>
+  --force-reinstall` into the pipeline `.venv` (a real wheel install this time, not the
+  usual `-e` editable install — no functional difference). Verified
+  `canto_hk_g2p.__version__ == "2.4.2"`.
+- **Reprocess**: retagged 763,375 `g2p` rows (`provenance='g2p_node_stale_v2.3.0'`),
+  `pipe run g2p` reconverted all 763,375 in 244s (~3,128/s), 763,347 accepted (100.0%
+  accept rate, `run_id=g2p_c15a9609b06a`). `manifest.build`/`manifest.export`/
+  `report.build` re-run — **746,474 entries / 1689.0h / 8,718 speakers, unchanged** from
+  pre-upgrade (gold=197 auto_gold=369,819 silver=257,926 bronze=118,532) — expected, this
+  class of fix changes jyutping text content not gate eligibility.
+- **Verify**: `pipe catalog verify` 17/17 PASS before and after. Full `pytest` suite
+  530/530 passed. Spot-checked `唔` resolution (`m4`, correct) across 5 sampled real
+  segments. No `test_catalog.py` baseline update needed (totals identical to T35's).
+- **Also delivered this session**: per-tier hour breakdown (gold 0.4h/auto_gold 858.5h/
+  silver 578.0h/bronze 252.1h) and a manifest-readiness check — 10/11 acceptance criteria
+  PASS, sole FAIL is `text_verified` (structural, unrelated to this upgrade, see T1
+  above). See DECISIONS.md 2026-07-24 T36 for full figures.
+
 ### T32. Upgrade `canto-hk-g2p` 2.1.0 → 2.3.0 (segmentation-shadow pruning fix) + corpus-wide g2p reprocess — done 2026-07-22
 - **What**: owner reported v2.3.0 released. Reinstalled (`uv pip install -e ~/Documents/canto-g2p`,
   refreshing stale 2.1.0 dist-info metadata — the editable `.so` had actually already been

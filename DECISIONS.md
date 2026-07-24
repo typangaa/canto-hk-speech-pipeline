@@ -1978,3 +1978,49 @@ sample-checked against before being trusted for cross-model agreement. Three of 
 bugs (T33/T34/T35) have now been found by literally reading real disagreeing pairs by
 eye — that remains the most reliable way to catch this class of issue; large percentage-
 of-corpus impact numbers are the confirmation, not the discovery method.
+
+## 2026-07-24 — T36: `canto-hk-g2p` 2.3.0 → 2.4.2, corpus-wide g2p reprocess
+
+**Decision**: same treatment as the T32 (2.1.0→2.3.0) precedent — owner had already
+upgraded the upstream `canto-g2p` source repo to v2.4.2 (three genuine content fixes
+across v2.4.0/2.4.1/2.4.2, not metadata-only), so retag `g2p.provenance` stale and
+reprocess the whole corpus rather than deferring to `pending_task.md`.
+
+**Upstream changes** (`~/Documents/canto-g2p`, HEAD `e810d51` == tag `v2.4.2`, working
+tree clean before this session started — owner's own commits, not made by this session):
+- v2.4.0 (`4315112`): resolve 離合詞/separable-verb-object compounds split by aspect
+  markers.
+- v2.4.1 (`4ae64bd`): read postfix currency counters (蚊/圓/元/毫/仙) as cardinal, not
+  year.
+- v2.4.2: correct 唔/滴 mis-tagged tone entries via `oral_hk.tsv`.
+
+**Install**: this time built a real wheel instead of the usual editable install —
+`maturin build --release -m Cargo.toml` → `canto_hk_g2p-2.4.2-cp38-abi3-manylinux_2_34_x86_64.whl`,
+then `uv pip install <wheel> --force-reinstall` into the pipeline `.venv`. Verified
+`canto_hk_g2p.__version__ == "2.4.2"`, module now resolves to the venv's own
+`site-packages/canto_hk_g2p/__init__.py` rather than pointing at the source tree (as the
+v2.3.0-era editable install did) — no functional difference, just a different install
+mechanism since the owner had already built the wheel independently.
+
+**Reprocess**: `UPDATE g2p SET provenance='g2p_node_stale_v2.3.0' WHERE provenance='g2p_node'`
+retagged 763,375 rows; `pipe run g2p` reconverted all 763,375 in 244s (~3,128/s), 763,347
+accepted (100.0% accept rate, `run_id=g2p_c15a9609b06a`). `manifest.build`/
+`manifest.export`/`report.build` re-run — **746,474 entries / 1689.0h / 8,718 speakers,
+unchanged** from the pre-upgrade baseline (gold=197 auto_gold=369,819 silver=257,926
+bronze=118,532) — expected, same as T32: this class of g2p fix changes jyutping text
+content, not `valid_fraction`-gate eligibility.
+
+**Verify**: `pipe catalog verify` 17/17 PASS both immediately before and after (row-count
+floor for `g2p` passed at actual=780,219 post-reprocess). Full `pytest` suite 530/530
+passed. Spot-checked `唔` resolution (`m4`, correct) across 5 sampled real segments.
+`test_manifest_build_matches_expected_corpus_totals` needed no baseline update — totals
+identical to the last-recorded (T35) baseline.
+
+**Per-tier hour breakdown** (requested by owner, computed post-reprocess): gold 197/0.4h
+(0.0%) · auto_gold 369,819/858.5h (50.8%) · silver 257,926/578.0h (34.2%) · bronze
+118,532/252.1h (14.9%) — sums to the manifest total above.
+
+**Manifest readiness** (owner asked "please advise if the manifest ready"): 10/11
+computed Acceptance Criteria PASS; sole FAIL is `text_verified` (0.0% vs. 100% required)
+— pre-existing structural gap requiring ongoing `pipe calibrate serve` human review (see
+"Ongoing" T1 in `pending_task.md`), unrelated to and unaffected by this g2p upgrade.
