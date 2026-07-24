@@ -127,6 +127,17 @@ def test_char_agreement_folds_fullwidth_latin_letters():
     assert char_agreement(["CNN報道", "ＣＮＮ報道"]) == 1.0
 
 
+def test_char_agreement_ignores_whitespace_around_english():
+    """Found 2026-07-24 (T35): sense_voice (CTC) systematically pads a space
+    around English/code-switch spans that qwen3_asr (AR) never inserts, e.g.
+    '睇唔出X有咩' vs '睇唔出 x 有咩' -- deflating agreement on spacing alone for
+    the identical underlying words, same class of bug as the case-mismatch fix
+    above (T34 backfill, DECISIONS.md)."""
+    ar_style = "兩人有講有笑，氣氛融洽，睇唔出X有咩唔舒服。"
+    ctc_style = "兩人有講有笑氣氛融洽睇唔出 x 有咩唔舒服。"
+    assert char_agreement([ar_style, ctc_style]) == 1.0
+
+
 def test_char_agreement_normalization_is_comparison_only():
     """Normalization must not be visible in char_agreement's own inputs being
     mutated -- compute_agreement_row (tested separately) still stores the

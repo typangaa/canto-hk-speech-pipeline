@@ -313,25 +313,28 @@ def test_manifest_build_matches_expected_corpus_totals(catalog_conn):
     Update this baseline only after an intentional, verified manifest.export re-run."""
     from pipeline.nodes.manifest import run_manifest_build
 
-    # Baseline jumped 2026-07-24 (T33+T34): two comparison-normalization bugs in
-    # asr.py's char_agreement() were fixed and corpus-wide recomputed this session --
-    # T33 (Simplified-vs-Traditional mismatch between the two active ASR models'
+    # Baseline jumped 2026-07-24 (T33+T34+T35): three comparison-normalization bugs
+    # in asr.py's char_agreement() were fixed and corpus-wide recomputed this session
+    # -- T33 (Simplified-vs-Traditional mismatch between the two active ASR models'
     # candidate text deflating agreement; 830,261 asr_results rows reconverted via
-    # OpenCC s2hk, 430,354 tier shifts) and T34 (English-case mismatch -- sense_voice
+    # OpenCC s2hk, 430,354 tier shifts), T34 (English-case mismatch -- sense_voice
     # lowercases English spans, qwen3_asr properly-cases them -- fixed by adding
-    # NFKC-normalize + lowercase to _normalize_for_agreement; 43,029 more tier shifts).
-    # Both were overwhelmingly upgrades (segments wrongly excluded/downgraded purely by
-    # a cross-model text-encoding mismatch, not an actual content disagreement), so the
-    # manifest-eligible pool grew substantially: 594,010 -> 741,824 entries (+147,814),
-    # 1,328.6h -> 1,680.2h. See DECISIONS.md 2026-07-24 and pending_task.md T33/T34.
-    # Re-verified via a fresh `manifest.export` run per this docstring's own update
-    # policy above.
-    BASELINE_COUNT = 741824
-    BASELINE_SPEAKERS = 8705
+    # NFKC-normalize + lowercase to _normalize_for_agreement; 43,029 more tier shifts),
+    # and T35 (English/code-switch whitespace mismatch -- sense_voice pads a space
+    # around English spans that qwen3_asr never inserts -- fixed by also stripping all
+    # whitespace in _normalize_for_agreement; 51,148 more tier shifts). All three were
+    # overwhelmingly upgrades (segments wrongly excluded/downgraded purely by a
+    # cross-model text-encoding mismatch, not an actual content disagreement), so the
+    # manifest-eligible pool grew substantially: 594,010 -> 741,824 -> 746,474 entries,
+    # 1,328.6h -> 1,680.2h -> 1,689.0h. See DECISIONS.md 2026-07-24 and pending_task.md
+    # T33/T34/T35. Re-verified via a fresh `manifest.export` run per this docstring's
+    # own update policy above.
+    BASELINE_COUNT = 746474
+    BASELINE_SPEAKERS = 8718
     BASELINE_GOLD = 197
-    BASELINE_AUTO_GOLD = 351491
-    BASELINE_SILVER = 256852
-    BASELINE_BRONZE = 133284
+    BASELINE_AUTO_GOLD = 369819
+    BASELINE_SILVER = 257926
+    BASELINE_BRONZE = 118532
     TIER_DEPLETION_TOLERANCE = 1000
 
     result = run_manifest_build()

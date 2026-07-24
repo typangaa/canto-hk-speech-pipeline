@@ -367,13 +367,21 @@ def _normalize_for_agreement(text: str) -> str:
     letters/digits to standard ASCII) and lowercase before comparing -- found
     2026-07-24 that sense_voice's English spans are consistently lowercased
     while qwen3_asr's are properly-cased, deflating agreement on case alone the
-    same way punctuation did (T33 backfill, DECISIONS.md). Strip all Unicode
-    punctuation (category "P*", covers both ASCII and CJK marks) and fold
-    Arabic/full-width digits to CJK numerals before comparing. Never mutates
-    stored text/best_text -- those keep the original, unnormalized strings."""
+    same way punctuation did (T34 backfill, DECISIONS.md). Also strip all
+    whitespace -- found 2026-07-24 (T35) that sense_voice (CTC) systematically
+    pads a space around English/code-switch spans (e.g. "出 x 有") that qwen3_asr
+    (AR) never inserts, deflating agreement on spacing alone the same way case
+    did. Strip all Unicode punctuation (category "P*", covers both ASCII and CJK
+    marks) and fold Arabic/full-width digits to CJK numerals before comparing.
+    Never mutates stored text/best_text -- those keep the original, unnormalized
+    strings (see DECISIONS.md 2026-07-24 T35 note: case/whitespace is fine to
+    fold away in this comparison-only path, but must NOT be force-normalized in
+    stored text -- qwen3_asr's natural casing carries real orthographic info,
+    e.g. "WhatsApp"/"CNN", and pronunciation doesn't depend on case)."""
     text = unicodedata.normalize("NFKC", text).lower()
     text = text.translate(_DIGIT_TO_CJK)
-    return "".join(ch for ch in text if not unicodedata.category(ch).startswith("P"))
+    text = "".join(ch for ch in text if not unicodedata.category(ch).startswith("P"))
+    return "".join(text.split())
 
 
 def char_agreement(texts: list[str]) -> float:

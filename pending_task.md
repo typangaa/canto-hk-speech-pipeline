@@ -464,9 +464,51 @@ the prior 2026-07-17 update; see Done section for what actually landed and when.
   its own docstring requires updating only after an intentional, verified
   `manifest.export` re-run — this was one). Full suite 529/529 passed, `catalog verify`
   17/17 PASS.
-- **Not done this session**: deleting `corpus.duckdb.pre_t32_backup` /
-  `corpus.duckdb.pre_t34_backup` (5.5GB each, scratchpad, not repo); DECISIONS.md dated
-  entry for T33+T34 combined.
+- **Follow-up (same session)**: both scratchpad backup files deleted after verification;
+  DECISIONS.md dated entry for T33+T34 combined written; all committed (`42f91fa`).
+
+### T35. Whitespace normalization for `char_agreement()` — done 2026-07-24
+- **What**: owner spotted a live example (segment `71d2807c1236`) where English still
+  looked inconsistent after T34's case fix — `qwen3_asr` "...睇唔出X有咩唔舒服。" vs
+  `sense_voice` "...睇唔出 x 有咩唔舒服。". Diagnosed: `sense_voice` (CTC) systematically
+  pads a space around English/code-switch spans that `qwen3_asr` (AR) never inserts.
+  `_normalize_for_agreement()` folded case (T34) but never stripped whitespace, so the
+  extra space chars still deflated `SequenceMatcher` agreement — same bug class as
+  T33/T34, third instance. Separately confirmed (owner asked "should x/X always be one
+  case?") that the *stored* `best_text`/manifest text does NOT need forced case
+  normalization: `compute_agreement_row()`'s tie-break (`ORDER BY r.model` + `max()`
+  keeps first-on-tie) already deterministically prefers `qwen3_asr`'s properly-cased
+  text whenever both models report the nominal 1.0 confidence (empirically verified:
+  1,554 uppercase vs. 38 lowercase isolated "X"/"x" in `best_text`, ~97.6% already
+  consistent) — case carries real orthographic info (e.g. "WhatsApp", "CNN") and
+  pronunciation doesn't depend on it, so forcing uniform case would only destroy
+  information for no training benefit. No fix needed there.
+- **Fix**: `_normalize_for_agreement()` (`pipeline/nodes/asr.py`) now also strips all
+  whitespace (`"".join(text.split())`) after the existing NFKC-fold/lowercase/
+  punctuation-strip/digit-fold. Comparison-only — never touches stored
+  `asr_agreement.best_text`/manifest text. 1 new test added
+  (`test_char_agreement_ignores_whitespace_around_english`), `test_asr_node.py` 59/59
+  passed.
+- **Backfill**: read-only dry-run first (same T33/T34 precedent) — projected 232,626
+  agreement changes / ~65,922 naive-bucket shifts across 1,241,610 active-model pairs.
+  Owner said "ok please proceed" — ran for real (`backfill_t35.py`, full-file
+  `corpus.duckdb` backup taken first, deleted after verification): **232,590 agreement
+  value changes, 51,148 real tier shifts (50,783 up / 365 down)** via the actual
+  `assign_tier()` (dry-run's naive bucket heuristic over-estimated since it didn't
+  apply the real DNSMOS auto_gold gate): `bronze→silver` 24,399 · `silver→auto_gold`
+  17,825 · `excluded→bronze` 6,511 · `excluded→silver` 1,287 · `bronze→auto_gold` 727 ·
+  `excluded→auto_gold` 34 (down: `silver→bronze` 226, `bronze→excluded` 125,
+  `silver→excluded` 10, `auto_gold→silver` 4). 198 gold ids excluded from scope (same
+  `text_verified` precedent). Took 118.8s.
+- **Post-backfill manifest rebuild**: `manifest.export` re-run — **741,824 → 746,474
+  entries (+4,650), 1,680.2h → 1,689.0h, 8,705 → 8,718 speakers** (gold=197
+  auto_gold=369,819 silver=257,926 bronze=118,532). `report.build` re-run,
+  `DATASET_REPORT.md` regenerated — 10/11 acceptance criteria PASS (only
+  `text_verified` fails, expected). Updated
+  `tests/test_catalog.py::test_manifest_build_matches_expected_corpus_totals`'s
+  baseline to the new verified totals. Full suite 530/530 passed, `catalog verify`
+  17/17 PASS. Spot-checked the original example: agreement 0.95 → 1.0, `best_text`
+  unchanged ("X" uppercase preserved).
 
 ### T32. Upgrade `canto-hk-g2p` 2.1.0 → 2.3.0 (segmentation-shadow pruning fix) + corpus-wide g2p reprocess — done 2026-07-22
 - **What**: owner reported v2.3.0 released. Reinstalled (`uv pip install -e ~/Documents/canto-g2p`,

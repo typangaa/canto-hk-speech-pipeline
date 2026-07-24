@@ -1915,3 +1915,66 @@ intentional, verified `manifest.export` re-run" policy. Full suite 529/529 passe
 Simplified/Traditional, Latin case/width) before being trusted for cross-model agreement
 — a systematic text-encoding difference from any single model will deflate agreement
 for every segment that model participates in, exactly as T33 and T34 both did.
+
+## 2026-07-24 — T35: whitespace normalization for `char_agreement()`, and why stored-text case is left alone
+
+**Decision**: extend `_normalize_for_agreement()` (`pipeline/nodes/asr.py`) to also strip
+all whitespace after the existing NFKC-fold/lowercase/punctuation-strip/digit-fold, then
+recompute `asr_agreement`/`tiers` corpus-wide for non-gold ids — same pattern as T33/T34.
+Explicitly decided **not** to force-normalize English letter case in the stored
+`best_text`/manifest text.
+
+**Trigger**: owner spotted a live example (segment `71d2807c1236`) where English still
+looked inconsistent after T34's case fix — `qwen3_asr` "...睇唔出X有咩唔舒服。" vs
+`sense_voice` "...睇唔出 x 有咩唔舒服。". Root cause: `sense_voice` (CTC) systematically
+pads a space around English/code-switch spans that `qwen3_asr` (AR) never inserts.
+T34 folded case but never stripped whitespace, so the residual space characters still
+deflated `SequenceMatcher` agreement — a third instance of the same comparison-bug class
+as T33/T34.
+
+**Execution**: read-only dry-run first (same T33/T34 scope-first pattern) — projected
+232,626 agreement changes across 1,241,610 active-model pairs, ~65,922 tier-bucket
+crossings by a naive threshold heuristic. Owner said "ok please proceed"; the real
+backfill (full-file `corpus.duckdb` backup taken first, deleted after verification) via
+the actual `assign_tier()` (which also applies the DNSMOS auto_gold gate the dry-run's
+heuristic didn't model) found **232,590 agreement value changes, 51,148 real tier shifts
+(50,783 up / 365 down)**: `bronze→silver` 24,399 · `silver→auto_gold` 17,825 ·
+`excluded→bronze` 6,511 · `excluded→silver` 1,287 · `bronze→auto_gold` 727 ·
+`excluded→auto_gold` 34 (down: `silver→bronze` 226, `bronze→excluded` 125,
+`silver→excluded` 10, `auto_gold→silver` 4). 198 gold ids out of scope (same
+`text_verified` precedent). Took 118.8s. 1 new regression test added
+(`test_char_agreement_ignores_whitespace_around_english`).
+
+**Manifest rebuild**: `manifest.export` re-run — **741,824 → 746,474 entries (+4,650),
+1,680.2h → 1,689.0h, 8,705 → 8,718 speakers** (gold=197 auto_gold=369,819 silver=257,926
+bronze=118,532). `report.build` re-run — 10/11 acceptance criteria PASS (only
+`text_verified` fails, expected). `test_catalog.py` baseline updated per its own
+update-after-verified-re-run policy. Full suite 530/530 passed, `catalog verify` 17/17
+PASS. Spot-checked the original example: agreement 0.95 → 1.0, `best_text` unchanged.
+
+**Should stored English case also be normalized to one style?** Owner asked this
+directly. Answer: **no** — investigated and confirmed the stored `best_text` (i.e. the
+manifest's canonical `text` field) does not need a forced-case backfill:
+- `compute_agreement_row()`'s tie-break is deterministic, not arbitrary: the discovery
+  query does `list(r.model ORDER BY r.model)`, and `"Qwen/Qwen3-ASR-1.7B+Cantonese"` sorts
+  before `"iic/SenseVoiceSmall+yue"` (ASCII `Q` < `i`); Python's `max()` keeps the
+  *first* element on a tie. Since both active models report the same nominal `1.0`
+  confidence placeholder, `qwen3_asr`'s properly-cased text always wins ties.
+- Empirically verified on the live catalog: isolated single-letter `"X"`/`"x"` in
+  `best_text` split 1,554 uppercase vs. 38 lowercase (~97.6% already consistent, the tiny
+  remainder being cases where `qwen3_asr`'s text was empty or itself wrote lowercase for
+  that segment) — not a 50/50 coin-flip as the raw two-candidate view might suggest.
+- Case carries real orthographic information (proper nouns/acronyms like "WhatsApp",
+  "CNN") that a forced-lowercase (or forced-uppercase) pass would destroy for no
+  training benefit — `canto-hk-g2p` passes English through unchanged and pronunciation
+  does not depend on letter case. Case/whitespace folding belongs only in the
+  comparison-only `_normalize_for_agreement()` path (where the question is "do these two
+  models agree on content"), never in the stored canonical text (where the question is
+  "what did the better model actually write").
+
+**Takeaway (extends T34's)**: whitespace joins punctuation/digit-width/Simplified-
+Traditional/Latin-case on the list of encoding dimensions any new ASR backend must be
+sample-checked against before being trusted for cross-model agreement. Three of these
+bugs (T33/T34/T35) have now been found by literally reading real disagreeing pairs by
+eye — that remains the most reliable way to catch this class of issue; large percentage-
+of-corpus impact numbers are the confirmation, not the discovery method.
