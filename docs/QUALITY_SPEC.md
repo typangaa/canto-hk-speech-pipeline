@@ -14,7 +14,14 @@ These are not threshold filters; a segment that fails any is structurally unusab
 |------|-------------|-----|
 | Sample rate | 48 kHz mono master | < 24 kHz is unusable for any modern TTS codec; never store below 48 kHz (`KNOWN_ISSUES.md §11`) |
 | Single speaker | diarization reports exactly 1 speaker, no overlap | Multi-speaker clips corrupt training + speaker labels (`KNOWN_ISSUES.md §10`) |
-| Verified text | `text_verified: true` before entering corpus | No segment trained on raw single-ASR output (`KNOWN_ISSUES.md §9`) |
+
+> **`text_verified` is not a corpus-inclusion gate** (corrected 2026-07-24 — removed as an
+> acceptance criterion, see CLAUDE.md/DECISIONS.md same date). The verification-confidence
+> **tier system** (`tier.assign` — `auto_gold`/`silver`/`bronze`, see CLAUDE.md's "Two tier
+> axes") is the pipeline's actual substitute for exhaustive per-segment human review — a
+> segment does not need `text_verified: true` to enter the manifest, only `filters.pass`,
+> a passing G2P `valid_fraction`, and a non-`excluded` tier. `text_verified` still gates
+> the `gold` tier specifically and still prioritises calibration ordering (§4 below).
 
 ---
 
@@ -92,8 +99,11 @@ How agreement drives the pipeline:
   uncertain.)
 - **Calibration ordering**: `calibrate.sample`/`pipe calibrate serve` reviews lowest-agreement segments first.
 
-**Final gate**: regardless of agreement, every segment that enters the training corpus
-must have `text_verified: true`. Agreement only prioritises human effort.
+**Not a final gate**: agreement (combined with DNSMOS) drives automatic `tier.assign`
+placement into `auto_gold`/`silver`/`bronze` — these tiers, not human verification, are
+what actually admits a segment to the corpus. `text_verified: true` is still required
+for the `gold` tier specifically; agreement otherwise only prioritises human calibration
+effort (`pipe calibrate serve` reviews lowest-agreement segments first).
 
 **Expected distribution**: clean broadcast speech → agreement 0.90+; casual/overlapping
 or noisy speech → lower.
@@ -186,7 +196,7 @@ Segments with duration > 18 seconds are accepted but flagged. They are rare unde
 Apply filters in this order (cheapest first to minimise computation):
 
 ```
-0. Hard gates: sample rate == 48 kHz, single speaker, text_verified
+0. Hard gates: sample rate == 48 kHz, single speaker
 1. Duration (O(1) from file header)
 2. Text length (O(n) on verified text)
 3. English ratio (O(n) on verified text)
@@ -232,7 +242,6 @@ The corpus is ready for TTS training when all pass:
 | Clean hours total | 100 h | 300 h |
 | Unique speakers | 100 | 200+ |
 | Sample rate | 48 kHz (100%) | 48 kHz (100%) |
-| `text_verified` coverage | 100% | 100% |
 | Single-speaker segments | 100% | 100% |
 | DNSMOS p50 | ≥ 3.0 | ≥ 3.2 |
 | SNR p50 | ≥ 25 dB | ≥ 30 dB |

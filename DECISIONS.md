@@ -2024,3 +2024,51 @@ identical to the last-recorded (T35) baseline.
 computed Acceptance Criteria PASS; sole FAIL is `text_verified` (0.0% vs. 100% required)
 — pre-existing structural gap requiring ongoing `pipe calibrate serve` human review (see
 "Ongoing" T1 in `pending_task.md`), unrelated to and unaffected by this g2p upgrade.
+
+## 2026-07-24 — T37: remove `text_verified` as an Acceptance Criteria gate
+
+**Decision**: owner asked directly to remove the `text_verified = 0.0% (require 100%)`
+row from the Acceptance Criteria and update documentation accordingly. Done —
+`text_verified` is no longer one of the computed PASS/FAIL rows anywhere in the pipeline
+or docs; it remains a real per-segment field (still reported as an informational
+percentage in `DATASET_REPORT.md`'s Summary table, still required for the `gold` tier).
+
+**Rationale**: this formalizes what the code already treated as true. `pipeline/nodes/
+manifest.py` has long carried the comment "text_verified is tracked but not yet
+enforced"; `pipeline/nodes/tier.py`'s verification-confidence tier system
+(`gold`/`auto_gold`/`silver`/`bronze`) was specifically designed as a statistical
+substitute for exhaustive human review (cross-model ASR agreement + DNSMOS, not a human,
+gates `auto_gold`/`silver`/`bronze`); and `pending_task.md`'s T1 was already reclassified
+2026-07-23 from a blocking requirement to "Ongoing — owner-paced, not a blocker" with no
+deadline or downstream dependency. Requiring literal 100% `text_verified` coverage as a
+corpus-readiness gate was never realistic under this design (calibration is manual,
+sample-based, and always will lag the corpus by construction) and was never actually
+enforced anywhere except this one report-generated PASS/FAIL line — every other part of
+the system (manifest eligibility, training-data selection) already used the tier instead.
+
+**Changed**:
+- `CLAUDE.md` — removed the `text_verified` row from the Acceptance Criteria table;
+  added a note explaining the tier system is the real gate and pointing to
+  `--min-tier gold` for the strictly human-verified subset.
+- `pipeline/nodes/report.py` — removed `text_verified_pct_min` from `ACCEPT` and its
+  `_check(...)` call from `generate_report()`'s criteria list; updated all "12 criteria"/
+  "11 computed criteria" counts in docstrings and generated markdown to 11/10
+  respectively. `n_verified`/the Summary-table `text_verified` row are unchanged
+  (still informational, not gated).
+- `docs/QUALITY_SPEC.md` — removed `text_verified` from the "Hard Gates" table (added a
+  note explaining the tier system supersedes it), rewrote §4's "Final gate" paragraph,
+  removed it from the filter-application-order list (step 0), removed it from the
+  "Acceptance Thresholds for Final Corpus" table.
+- `docs/MANIFEST_SCHEMA.md` — rewrote the `text_verified` field's "Constraint" line (was:
+  "every segment in the final training corpus must be true"), rewrote the
+  `asr_agreement` field's "Not a final gate — text_verified is" line, and removed the
+  hard-error check on `text_verified` from the example validation script.
+- `tests/test_report.py` — updated both `len(criteria) == 11` assertions to `== 10`
+  (pure-function test and the real-catalog integration test).
+- `metadata/DATASET_REPORT.md` regenerated via `pipe run report.build`.
+
+**Result**: with `text_verified` no longer a gate, all 10 remaining computed criteria
+PASS (single-speaker remains a design guarantee, not independently computed) — the
+corpus is now **READY FOR TRAINING** per `DATASET_REPORT.md`. No catalog data changed;
+this was a documentation/report-logic-only change. Full `pytest` suite and
+`pipe catalog verify` re-run to confirm no regression.

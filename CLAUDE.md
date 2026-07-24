@@ -423,7 +423,6 @@ Dataset is ready for TTS training when ALL pass:
 | Total clean hours | ≥ 100 h |
 | Unique speakers | ≥ 100 |
 | Sample rate | 48000 Hz, 100% of segments |
-| Human-verified text (`text_verified`) | 100% |
 | DNSMOS median (p50) | ≥ 3.2 |
 | SNR median (p50) | ≥ 30 dB |
 | Jyutping valid rate | ≥ 99% |
@@ -433,10 +432,19 @@ Dataset is ready for TTS training when ALL pass:
 | Duration in 3–20s range | 100% |
 | Windows paths in manifest | 0 |
 
+**`text_verified` (human-verified text) is deliberately NOT an acceptance criterion** —
+removed 2026-07-24 (DECISIONS.md same date). It remains a real per-segment field, reported
+as an informational percentage in `DATASET_REPORT.md`'s Summary section, and is what the
+`gold` tier requires — but corpus-wide 100% human verification was never the actual gate:
+the verification-confidence **tier system** (`auto_gold`/`silver`/`bronze`, see "Two tier
+axes" above) is the pipeline's designed substitute for exhaustive human review, and T1 in
+`pending_task.md` already established (2026-07-23) that full manual calibration is
+owner-paced/ongoing, not a blocker. Run `--min-tier gold` to see the strictly
+human-verified subset's own numbers.
+
 Check with `python -m pipeline.cli run report.build` — computes fresh from the catalog and
 writes `metadata/DATASET_REPORT.md` with PASS/FAIL per criterion (single-speaker is a
 pipeline-design guarantee, reported separately — see `pipeline/nodes/report.py`).
-`--min-tier gold` scopes the check to the human-verified subset.
 
 **CHECKPOINT**: when all criteria pass, stop and present `DATASET_REPORT.md` for human
 review before the corpus is used for TTS model training.

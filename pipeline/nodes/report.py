@@ -16,28 +16,31 @@ except config; no catalog writer connection is ever opened (run_manifest_build
 uses connect_ro() internally) -- this node is read-only against the catalog
 and only ever writes metadata/DATASET_REPORT.md.
 
-12 acceptance criteria (CLAUDE.md "Acceptance Criteria" section) are checked
+11 acceptance criteria (CLAUDE.md "Acceptance Criteria" section) are checked
 here, not the legacy script's 9 -- the legacy ACCEPT dict defined
 single_speaker_pct and jyutping_valid_rate_min but never actually added either
 to its own `checks` list (a real bug: 2 of the 11 declared thresholds were
-silently never evaluated). This version checks all 12 named in CLAUDE.md, with
-two deliberately reported as non-boolean/non-PASS-FAIL "honest" notes rather
-than faked results:
+silently never evaluated). This version checks all 11 named in CLAUDE.md, with
+one deliberately reported as a non-boolean/non-PASS-FAIL "honest" note rather
+than a faked result:
 
-  - text_verified: the current manifest-eligible pool intentionally includes
-    non-human-verified statistical tiers (auto_gold/silver/bronze -- see
-    pipeline/nodes/tier.py's module docstring), so this criterion legitimately
-    reads well under 100% right now. It is still reported as a real
-    percentage with a PASS/FAIL line against the 100% bar (expected to FAIL
-    until the corpus is fully hand-verified, or the report is generated with
-    min_tier='gold') -- not fudged to pass.
   - single-speaker segments: guaranteed by pipeline DESIGN (VAD-cut
     segmentation always runs *within* a single diarization-detected speaker
     turn -- CLAUDE.md hard constraint #5), not re-verified per-segment from
     catalog data at report time -- there is no per-segment "how many speakers
     are actually in this clip" column to check independently. Reported as a
     design-guarantee note, not a PASS/FAIL line, so it is never confused with
-    the 11 criteria that ARE computed from live data.
+    the 10 criteria that ARE computed from live data.
+
+  - text_verified: removed as an acceptance criterion 2026-07-24 (CLAUDE.md /
+    DECISIONS.md same date) -- the manifest-eligible pool intentionally
+    includes non-human-verified statistical tiers (auto_gold/silver/bronze --
+    see pipeline/nodes/tier.py's module docstring) as the pipeline's designed
+    substitute for exhaustive human review, so requiring corpus-wide 100%
+    human verification was never the actual readiness bar. Still reported as
+    an informational percentage in the Summary table (not in the Acceptance
+    Criteria list) and still what the `gold` tier requires; use
+    `min_tier='gold'` to see the strictly human-verified subset's own numbers.
 
 Jyutping valid-rate aggregation: computed as
 (total valid tokens across every manifest-eligible entry) / (total tokens
@@ -86,7 +89,6 @@ ACCEPT = {
     "total_hours_min": 100.0,
     "speakers_min": 100,
     "sample_rate_pct_min": 1.0,
-    "text_verified_pct_min": 1.0,
     "dnsmos_p50_min": 3.2,
     "snr_p50_min": 30.0,
     "jyutping_valid_rate_min": 0.99,
@@ -140,7 +142,7 @@ def _jyutping_valid_rate(entries: list[dict]) -> tuple[float, int, int]:
 
 def generate_report(entries: list[dict], *, min_tier: str | None = None) -> tuple[str, list[dict]]:
     """Pure function: manifest-eligible entries -> (markdown string, criteria list).
-    criteria is the list of dicts _check() produces for the 11 boolean
+    criteria is the list of dicts _check() produces for the 10 boolean
     acceptance criteria (single-speaker is reported separately as a design
     note, not included in this list -- see module docstring)."""
     n = len(entries)
@@ -212,8 +214,9 @@ def generate_report(entries: list[dict], *, min_tier: str | None = None) -> tupl
         "",
         "## Acceptance Criteria",
         "",
-        "(CLAUDE.md \"Acceptance Criteria\" table is the source of truth for these 12 rows;"
-        " see this node's module docstring for how each is computed.)",
+        "(CLAUDE.md \"Acceptance Criteria\" table is the source of truth for these 11 rows;"
+        " see this node's module docstring for how each is computed. `text_verified` is not"
+        " one of them -- see the Summary table above and the module docstring for why.)",
         "",
     ]
 
@@ -221,7 +224,6 @@ def generate_report(entries: list[dict], *, min_tier: str | None = None) -> tupl
         _check("Total clean hours", total_hours, ACCEPT["total_hours_min"]),
         _check("Unique speakers", len(speakers), ACCEPT["speakers_min"], fmt="{:d}"),
         _check("Sample rate 48000Hz pct", n_48k / n, ACCEPT["sample_rate_pct_min"], fmt="{:.3f}"),
-        _check("text_verified pct", n_verified / n, ACCEPT["text_verified_pct_min"], fmt="{:.3f}"),
         _check("DNSMOS p50", percentile(dnsmos_vals, 50), ACCEPT["dnsmos_p50_min"]),
         _check("SNR p50 (dB)", percentile(snr_vals, 50), ACCEPT["snr_p50_min"]),
         _check("Jyutping valid rate", jyutping_rate, ACCEPT["jyutping_valid_rate_min"], fmt="{:.4f}"),
@@ -243,7 +245,7 @@ def generate_report(entries: list[dict], *, min_tier: str | None = None) -> tupl
     all_pass = all(c["passed"] for c in criteria)
     lines += [
         "",
-        f"**Overall (11 computed criteria; single-speaker is a design guarantee, see above): "
+        f"**Overall (10 computed criteria; single-speaker is a design guarantee, see above): "
         f"{'READY FOR TRAINING' if all_pass else 'NOT YET READY'}**",
         "",
         "## Source Breakdown",
@@ -288,7 +290,7 @@ def run_report_build(*, min_tier: str | None = None) -> dict:
     run_manifest_build() / label_store.py's run_label_store() shape (no async,
     no orchestrator conn= injection: this is a cheap, read-mostly, file-writing
     node, not a GPU batch node). Rebuilds the manifest-eligible pool fresh from
-    the catalog on every call (via run_manifest_build), computes the 12
+    the catalog on every call (via run_manifest_build), computes the 11
     CLAUDE.md acceptance criteria against it, and writes
     metadata/DATASET_REPORT.md.
 
@@ -300,7 +302,7 @@ def run_report_build(*, min_tier: str | None = None) -> dict:
 
     Returns a summary dict: path written, entry/hour/speaker counts, the full
     criteria list (each a dict with label/value/threshold/passed/line), and
-    overall_pass (True iff all 11 computed criteria pass -- the single-speaker
+    overall_pass (True iff all 10 computed criteria pass -- the single-speaker
     design guarantee is not a boolean and is not included in this rollup).
     """
     from pipeline.config import REPORT_PATH

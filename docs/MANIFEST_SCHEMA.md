@@ -181,8 +181,11 @@ The **canonical, human-verified** transcript in Traditional Chinese (written Can
 decision flips `asr_agreement.text_verified` + `tiers.tier='gold'`). `false` for
 interim ASR-only entries.
 
-**Constraint**: every segment in the **final training corpus** must be `true`. The
-acceptance criteria require 100% coverage.
+**Constraint**: none — **not** an acceptance criterion (removed 2026-07-24, CLAUDE.md/
+DECISIONS.md same date). The corpus's actual inclusion gate is the verification-
+confidence tier (`gold`/`auto_gold`/`silver`/`bronze`, see CLAUDE.md "Two tier axes"),
+which substitutes statistical cross-model agreement + DNSMOS for exhaustive human
+review. `text_verified: true` is required only to reach the `gold` tier specifically.
 
 ---
 
@@ -206,8 +209,9 @@ re-calibration. Each element:
 Mean pairwise character-level overlap across `asr_candidates`, rounded to 3 decimals.
 Range 0.000–1.000. 1.0 = all models produced identical text.
 
-**Use**: prioritises human calibration (low agreement reviewed first) and is the ASR
-filter signal (`docs/QUALITY_SPEC.md §4`). Not a final gate — `text_verified` is.
+**Use**: prioritises human calibration (low agreement reviewed first), is the ASR
+filter signal (`docs/QUALITY_SPEC.md §4`), and (with DNSMOS) drives automatic
+`tier.assign` placement — the tier, not `text_verified`, is the actual corpus gate.
 
 ---
 
@@ -472,10 +476,8 @@ with open("metadata/manifest.jsonl") as f:
             print(f"Line {i}: sample_rate not 48000: {e.get('sample_rate')}")
             errors += 1
 
-        # verified text (final corpus must be 100% verified)
-        if e.get("text_verified") is not True:
-            print(f"Line {i}: text_verified not true")
-            errors += 1
+        # NOTE: text_verified is NOT validated here as a hard gate (removed as an
+        # acceptance criterion 2026-07-24) -- the tier system substitutes for it.
 
         # at least 2 ASR candidates
         if len(e.get("asr_candidates", [])) < 2:

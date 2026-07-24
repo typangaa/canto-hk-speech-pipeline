@@ -129,7 +129,7 @@ def test_generate_report_all_pass_reports_ready():
     ]
 
     md, criteria = generate_report(entries)
-    assert len(criteria) == 11
+    assert len(criteria) == 10
     assert all(c["passed"] for c in criteria)
     assert "READY FOR TRAINING" in md
 
@@ -179,7 +179,7 @@ def test_run_report_build_smoke_against_real_catalog():
     assert result["count"] > 0
     assert result["total_hours"] > 0
     assert result["n_speakers"] > 0
-    assert len(result["criteria"]) == 11
+    assert len(result["criteria"]) == 10
     assert os.path.exists(REPORT_PATH)
 
     with open(REPORT_PATH, encoding="utf-8") as f:

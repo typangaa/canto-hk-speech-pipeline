@@ -364,6 +364,28 @@ the prior 2026-07-17 update; see Done section for what actually landed and when.
 
 > Entries dated 2026-07-16 and earlier rotated out to `DECISIONS.md` (2026-07-19 cleanup pass) to keep this file to the recent working window — same rotation `PROGRESS.md` uses. Full history is in `DECISIONS.md`, chronological, nothing lost.
 
+### T37. Remove `text_verified` as an Acceptance Criteria gate — done 2026-07-24
+- **What**: owner asked directly to remove the `text_verified = 0.0% (require 100%)` row
+  from the Acceptance Criteria and update documentation accordingly. This formalizes what
+  the code already treated as true — `manifest.py` has long noted "text_verified is
+  tracked but not yet enforced", and the `tier.assign` verification-confidence system
+  (`gold`/`auto_gold`/`silver`/`bronze`) was specifically built as a statistical
+  substitute for exhaustive human review; T1 above was already reclassified 2026-07-23 as
+  owner-paced/ongoing, not a blocker. Full rationale + change list in DECISIONS.md
+  2026-07-24 T37.
+- **Changed**: `CLAUDE.md` Acceptance Criteria table (row removed + explanatory note);
+  `pipeline/nodes/report.py` (`ACCEPT`/`generate_report()` no longer compute a
+  `text_verified` PASS/FAIL, docstring counts updated 12→11/11→10; the Summary-table
+  `text_verified %` stays, informational only); `docs/QUALITY_SPEC.md` (Hard Gates table,
+  §4 "Final gate" paragraph, filter-order step 0, Acceptance Thresholds table);
+  `docs/MANIFEST_SCHEMA.md` (`text_verified` field constraint, `asr_agreement` field's
+  gate note, validation-script example); `tests/test_report.py` (both
+  `len(criteria) == 11` assertions → `== 10`).
+- **Verify**: `pytest tests/test_report.py` 15/15 passed; full suite + `catalog verify`
+  re-run same session (see below). `pipe run report.build` re-run — **10/10 remaining
+  criteria now PASS, overall flips to READY FOR TRAINING** (746,474 entries / 1689.0h /
+  8,718 speakers, unchanged — no catalog data touched, report-logic-only change).
+
 ### T33. Corpus-wide Simplified→Traditional-HK backfill for `asr_results`/`asr_agreement`/`tiers` — done 2026-07-23
 - **What**: owner asked "please backfill all the corpus" — full corpus-wide fix for the
   Simplified-Chinese contamination found the same session (originally scoped, before this
