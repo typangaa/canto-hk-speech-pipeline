@@ -135,17 +135,61 @@ MANDARIN_FLAG_REASON = "mandarin"
 #   WRONG_SPEAKER_ID_FLAG_REASON -- the audio IS single-speaker, but
 #   speaker.cluster assigned it the wrong speaker_id (a harmless metadata
 #   mislabel -- the clip is still fine for TTS training, just filed under the
-#   wrong speaker). Submitted as decision='flagged' (does NOT exclude, does
-#   NOT touch tiers/asr_agreement -- see record_decision's 'flagged' branch),
-#   purely for later triage/relabelling.
+#   wrong speaker). **Not its own decision** (changed 2026-07-23, owner
+#   feedback: a wrong speaker_id must not force skip/reject on an otherwise-
+#   good segment) -- the calibrate_server.py UI exposes this as a checkbox
+#   that rides along with whichever decision the reviewer actually submits
+#   (commonly 'verified': text_verified=True + tier='gold', same as any other
+#   verify, with flag_reason='wrong_speaker_id' noted alongside for triage).
 #
-# Both land in summary_stats()'s top_flag_reasons leaderboard (which already
-# scopes to decision IN ('flagged', 'rejected') AND flag_reason IS NOT NULL --
-# no changes needed there) and are the ground-truth signal T9's
-# speaker-centroid cosine pruning threshold will eventually be calibrated
-# against.
+# Both are the ground-truth signal T9's speaker-centroid cosine pruning
+# threshold will eventually be calibrated against, and land in
+# summary_stats()'s top_flag_reasons leaderboard regardless of which decision
+# they're attached to (widened 2026-07-23 -- see that function).
 NOT_SINGLE_SPEAKER_FLAG_REASON = "not_single_speaker"
 WRONG_SPEAKER_ID_FLAG_REASON = "wrong_speaker_id"
+
+# Minimum duration for a candidate speaker-reference clip (2026-07-23, T9 UI gap):
+# a sub-3s clip usually isn't enough audio to judge a voice by ear, so exclude it
+# from the reference pool -- doesn't affect the *current* segment being reviewed,
+# only which OTHER same-speaker_id clip gets offered as cross-check reference.
+_SPEAKER_REF_MIN_DURATION_S = 3.0
+
+
+def speaker_ref_segment(
+    conn, speaker_id: str, exclude_ids: "set[str] | list[str] | None" = None
+) -> dict | None:
+    """Pick one other segment sharing `speaker_id`, for the "Wrong speaker ID"
+    button's cross-check playback (T9 UI gap, found 2026-07-23 -- the button
+    existed with only an id/cluster-size to go on, no actual audio to compare
+    against). `exclude_ids` lets the caller cycle through the cluster instead
+    of always getting the same clip back. Returns None if the cluster has no
+    other long-enough segment (e.g. a singleton cluster, or already exhausted
+    by exclude_ids)."""
+    if not speaker_id:
+        return None
+    exclude_ids = exclude_ids or []
+    where = ["sp.speaker_id = ?", "s.duration_sec >= ?"]
+    params: list = [speaker_id, _SPEAKER_REF_MIN_DURATION_S]
+    if exclude_ids:
+        placeholders = ",".join("?" for _ in exclude_ids)
+        where.append(f"sp.id NOT IN ({placeholders})")
+        params.extend(exclude_ids)
+    row = conn.execute(
+        f"""
+        SELECT sp.id, s.duration_sec, s.source, s.program
+        FROM speakers sp
+        JOIN segments s ON s.id = sp.id
+        WHERE {' AND '.join(where)}
+        ORDER BY random()
+        LIMIT 1
+        """,
+        params,
+    ).fetchone()
+    if row is None:
+        return None
+    seg_id, duration_sec, source, program = row
+    return {"id": seg_id, "duration_sec": duration_sec, "source": source, "program": program}
 
 # Fixed flag_reasons for the two "not HK Cantonese" one-click buttons (added
 # 2026-07-18, same pattern as MANDARIN_FLAG_REASON above -- CLAUDE.md Hard
@@ -420,10 +464,12 @@ def pending_queue_rows(
         f"""
         SELECT c.id, a.best_text, a.agreement, s.source, s.audio_path,
                s.duration_sec, s.program, c.decision, c.reviewed_text, c.flag_reason,
-               c.sample_batch, c.queued_at
+               c.sample_batch, c.queued_at, sp.speaker_id,
+               (SELECT count(*) FROM speakers sp2 WHERE sp2.speaker_id = sp.speaker_id) AS speaker_seg_count
         FROM calibration_review c
         JOIN asr_agreement a ON c.id = a.id
         JOIN segments s ON c.id = s.id
+        LEFT JOIN speakers sp ON sp.id = c.id
         WHERE {' AND '.join(where)}
         ORDER BY c.queued_at ASC
         {limit_sql}
@@ -433,7 +479,8 @@ def pending_queue_rows(
     items = []
     for row in rows:
         (seg_id, best_text, agreement, source_, audio_path, duration_sec, program,
-         decision, reviewed_text, flag_reason, sample_batch_, queued_at) = row
+         decision, reviewed_text, flag_reason, sample_batch_, queued_at,
+         speaker_id, speaker_seg_count) = row
         items.append({
             "id": seg_id,
             "best_text": best_text,
@@ -447,6 +494,8 @@ def pending_queue_rows(
             "flag_reason": flag_reason,
             "sample_batch": sample_batch_,
             "queued_at": str(queued_at) if queued_at else None,
+            "speaker_id": speaker_id,
+            "speaker_seg_count": speaker_seg_count,
             "candidates": _fetch_candidates(conn, seg_id),
         })
     return items
@@ -744,12 +793,14 @@ def summary_stats(conn, sample_batch: str | None = None) -> dict:
     ]
     avg_edit_distance = round(sum(edits) / len(edits), 2) if edits else None
 
-    # Includes 'rejected' as well as 'flagged' (added 2026-07-15) so the Mandarin-flag
-    # button's flag_reason='mandarin' rejections (see MANDARIN_FLAG_REASON) show up here
-    # too, not just informational 'flagged' reports.
-    where_sql, params = _where(
-        "c.decision IN ('flagged', 'rejected') AND c.flag_reason IS NOT NULL"
-    )
+    # No decision-type restriction (widened 2026-07-23): flag_reason is meaningful
+    # regardless of which decision it rides with -- 'rejected' (Mandarin/multi-speaker/
+    # generic reject), 'flagged' (pipeline-bug reports), and now 'verified'/'skipped'
+    # too, since the wrong-speaker-id checkbox (T9) rides along with Verify so a
+    # segment can stay verified while still being noted for re-clustering triage.
+    # Restricting to ('flagged', 'rejected') would have silently hidden every
+    # wrong_speaker_id note attached to a verified segment from this leaderboard.
+    where_sql, params = _where("c.flag_reason IS NOT NULL")
     flag_rows = conn.execute(
         f"SELECT c.flag_reason, count(*) FROM calibration_review c {where_sql} "
         f"GROUP BY c.flag_reason ORDER BY count(*) DESC LIMIT 10",
@@ -1062,7 +1113,7 @@ def _fetch_candidates(conn, seg_id: str) -> list[dict]:
 
 def _row_to_item(row, candidates) -> dict:
     (seg_id, best_text, agreement, source, audio_path, duration_sec, program,
-     decision, reviewed_text, flag_reason, sample_batch) = row
+     decision, reviewed_text, flag_reason, sample_batch, speaker_id, speaker_seg_count) = row
     return {
         "id": seg_id,
         "best_text": best_text,
@@ -1078,6 +1129,11 @@ def _row_to_item(row, candidates) -> dict:
         # /api/submit so append_pending_decision() can scope the offline
         # decision buffer by batch (see calibrate_server.py).
         "sample_batch": sample_batch,
+        # speaker_id/speaker_seg_count (added 2026-07-23, T9 UI gap): the
+        # "Wrong speaker ID" button previously had zero speaker context to
+        # judge against -- a reviewer was pressing it on pure guesswork.
+        "speaker_id": speaker_id,
+        "speaker_seg_count": speaker_seg_count,
         "candidates": candidates,
     }
 
@@ -1120,10 +1176,12 @@ def next_pending(
         f"""
         SELECT c.id, a.best_text, a.agreement, s.source, s.audio_path,
                s.duration_sec, s.program, c.decision, c.reviewed_text, c.flag_reason,
-               c.sample_batch
+               c.sample_batch, sp.speaker_id,
+               (SELECT count(*) FROM speakers sp2 WHERE sp2.speaker_id = sp.speaker_id) AS speaker_seg_count
         FROM calibration_review c
         JOIN asr_agreement a ON c.id = a.id
         JOIN segments s ON c.id = s.id
+        LEFT JOIN speakers sp ON sp.id = c.id
         WHERE {' AND '.join(where)}
         ORDER BY {order_sql}
         LIMIT 1
@@ -1144,10 +1202,12 @@ def get_item(conn, seg_id: str) -> dict | None:
         """
         SELECT c.id, a.best_text, a.agreement, s.source, s.audio_path,
                s.duration_sec, s.program, c.decision, c.reviewed_text, c.flag_reason,
-               c.sample_batch
+               c.sample_batch, sp.speaker_id,
+               (SELECT count(*) FROM speakers sp2 WHERE sp2.speaker_id = sp.speaker_id) AS speaker_seg_count
         FROM calibration_review c
         JOIN asr_agreement a ON c.id = a.id
         JOIN segments s ON c.id = s.id
+        LEFT JOIN speakers sp ON sp.id = c.id
         WHERE c.id = ?
         """,
         [seg_id],

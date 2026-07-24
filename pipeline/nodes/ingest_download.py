@@ -364,7 +364,15 @@ def _download_youtube_source(
     """args.cookies_from_browser (e.g. 'chrome' or 'chrome:Profile 1'), when set,
     is passed straight through as yt-dlp's --cookies-from-browser value. Added
     2026-07-17 after YouTube's bot-check ("Sign in to confirm you're not a bot")
-    started blocking 100% of anonymous yt-dlp requests — see DECISIONS.md."""
+    started blocking 100% of anonymous yt-dlp requests — see DECISIONS.md.
+
+    --match-filter has `!is_live`: a currently-live video has no known duration at
+    filter time, so the duration<14400 check can't reject it and yt-dlp streams the
+    live feed in real time (unbounded — `--max-filesize` can't help either, since
+    live/DASH manifests usually don't report a size upfront). Deliberately does NOT
+    exclude `was_live` (an ended broadcast has a real duration once it's over) —
+    archived gov/edu session recordings are high-value and must still pass through.
+    See DECISIONS.md 2026-07-23."""
     url = entry.get("url", "")
     if not url or url.startswith(("SKIP", "SEARCH", "PLACEHOLDER")):
         log.warning(f"Skipping {entry['name']}: no valid URL")
@@ -391,7 +399,7 @@ def _download_youtube_source(
         "--retry-sleep", "exp=1:60",
         "--output", outtmpl,
         "--download-archive", str(ROOT / "metadata" / "yt_archive.txt"),
-        "--match-filter", "duration > 120 & duration < 14400",
+        "--match-filter", "!is_live & duration > 120 & duration < 14400",
         "--max-filesize", "500M",
         "--no-warnings", "--quiet", "--ignore-errors", "--no-part",
     ]

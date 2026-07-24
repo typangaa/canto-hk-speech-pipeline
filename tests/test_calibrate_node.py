@@ -40,6 +40,7 @@ from pipeline.nodes.calibrate import (
     run_calibrate_flush_pending,
     run_calibrate_prune_excluded,
     run_calibrate_sample,
+    speaker_ref_segment,
     summary_stats,
 )
 
@@ -492,6 +493,99 @@ def test_record_decision_wrong_speaker_id_does_not_exclude(scratch_conn):
     assert tier_row == ("silver", "tier_assign")  # untouched
     agreement_row = conn.execute("SELECT text_verified FROM asr_agreement WHERE id='s1'").fetchone()
     assert agreement_row == (False,)  # untouched
+
+
+def test_record_decision_verified_with_wrong_speaker_id_flag_still_verifies(scratch_conn):
+    """2026-07-23 owner feedback: wrong-speaker-id must not force skip/reject on
+    an otherwise-good segment -- the UI checkbox rides along with 'verified', so
+    the segment must still get text_verified=True + tier='gold' AND keep the
+    flag_reason recorded for T9 triage, in the same write."""
+    conn = scratch_conn
+    _seed_segment(conn, "s1")
+    conn.execute("INSERT INTO calibration_review (id, decision) VALUES ('s1', 'pending')")
+
+    record_decision(conn, "s1", "verified", "已核實嘅文字", flag_reason=WRONG_SPEAKER_ID_FLAG_REASON)
+
+    review = conn.execute(
+        "SELECT decision, reviewed_text, flag_reason FROM calibration_review WHERE id='s1'"
+    ).fetchone()
+    assert review == ("verified", "已核實嘅文字", "wrong_speaker_id")
+    tier_row = conn.execute("SELECT tier FROM tiers WHERE id='s1'").fetchone()
+    assert tier_row == ("gold",)
+    agreement_row = conn.execute(
+        "SELECT text_verified, best_text FROM asr_agreement WHERE id='s1'"
+    ).fetchone()
+    assert agreement_row == (True, "已核實嘅文字")
+
+
+def test_summary_stats_top_flag_reasons_includes_verified_decisions(scratch_conn):
+    """Widened 2026-07-23: the leaderboard must not be blind to a flag_reason
+    just because it rode with 'verified' instead of 'flagged'/'rejected' --
+    otherwise every wrong_speaker_id note attached via the checkbox+Verify
+    flow would silently vanish from triage."""
+    conn = scratch_conn
+    _seed_segment(conn, "s1")
+    conn.execute("INSERT INTO calibration_review (id, decision) VALUES ('s1', 'pending')")
+
+    record_decision(conn, "s1", "verified", "text", flag_reason=WRONG_SPEAKER_ID_FLAG_REASON)
+
+    stats = summary_stats(conn)
+    assert {"reason": "wrong_speaker_id", "count": 1} in stats["top_flag_reasons"]
+
+
+# ---------------------------------------------------------------------------
+# T9 UI gap (2026-07-23): speaker_id/speaker_seg_count in next_pending/get_item,
+# and speaker_ref_segment() for the "Wrong speaker ID" cross-check reference clip.
+# ---------------------------------------------------------------------------
+
+def test_next_pending_includes_speaker_id_and_cluster_size(scratch_conn):
+    conn = scratch_conn
+    _seed_segment(conn, "s1")
+    _seed_segment(conn, "s2")
+    conn.execute("INSERT INTO calibration_review (id, decision) VALUES ('s1', 'pending')")
+    conn.execute("INSERT INTO speakers (id, speaker_id) VALUES ('s1', 'spk_a'), ('s2', 'spk_a')")
+
+    item = next_pending(conn)
+
+    assert item["speaker_id"] == "spk_a"
+    assert item["speaker_seg_count"] == 2
+
+
+def test_next_pending_speaker_id_none_when_unclustered(scratch_conn):
+    conn = scratch_conn
+    _seed_segment(conn, "s1")
+    conn.execute("INSERT INTO calibration_review (id, decision) VALUES ('s1', 'pending')")
+
+    item = next_pending(conn)
+
+    assert item["speaker_id"] is None
+
+
+def test_speaker_ref_segment_returns_another_clip_from_same_cluster(scratch_conn):
+    conn = scratch_conn
+    _seed_segment(conn, "s1")
+    _seed_segment(conn, "s2")
+    conn.execute("INSERT INTO speakers (id, speaker_id) VALUES ('s1', 'spk_a'), ('s2', 'spk_a')")
+
+    ref = speaker_ref_segment(conn, "spk_a", exclude_ids=["s1"])
+
+    assert ref["id"] == "s2"
+
+
+def test_speaker_ref_segment_excludes_already_shown_ids(scratch_conn):
+    conn = scratch_conn
+    _seed_segment(conn, "s1")
+    conn.execute("INSERT INTO speakers (id, speaker_id) VALUES ('s1', 'spk_a')")
+
+    ref = speaker_ref_segment(conn, "spk_a", exclude_ids=["s1"])
+
+    assert ref is None
+
+
+def test_speaker_ref_segment_none_for_unknown_speaker(scratch_conn):
+    conn = scratch_conn
+    assert speaker_ref_segment(scratch_conn, "no_such_speaker") is None
+    assert speaker_ref_segment(scratch_conn, "") is None
 
 
 # ---------------------------------------------------------------------------

@@ -110,6 +110,7 @@ from pipeline.nodes.calibrate import (
     record_pause_qc_skip,
     run_calibrate_prune_excluded,
     run_calibrate_sample,
+    speaker_ref_segment,
     summary_stats,
 )
 
@@ -362,7 +363,10 @@ def _offline_summary_stats(sample_batch: str | None) -> dict:
             agreements_by_decision.setdefault(e["decision"], []).append(item["agreement"])
         if e["decision"] == "verified" and item and e.get("text") is not None:
             edits.append(_levenshtein(item.get("best_text") or "", e["text"]))
-        if e["decision"] in ("flagged", "rejected") and e.get("flag_reason"):
+        # No decision-type restriction (widened 2026-07-23, mirrors summary_stats()
+        # in pipeline/nodes/calibrate.py) -- wrong_speaker_id now commonly rides with
+        # decision='verified' via the T9 checkbox, not just 'flagged'/'rejected'.
+        if e.get("flag_reason"):
             flag_counter[e["flag_reason"]] = flag_counter.get(e["flag_reason"], 0) + 1
     return {
         "decision_counts": _offline_queue_stats(sample_batch, None),
@@ -430,6 +434,17 @@ def _build_app(default_batch: str | None):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def _send_audio_file(self, audio_path: Path) -> None:
+            content_type = _AUDIO_CONTENT_TYPES.get(
+                audio_path.suffix.lower(), "application/octet-stream"
+            )
+            data = audio_path.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
 
         def do_GET(self):  # noqa: N802 - stdlib method name
             try:
@@ -628,15 +643,46 @@ def _build_app(default_batch: str | None):
                 if not audio_path.exists():
                     self.send_error(404, f"file missing on disk: {audio_path}")
                     return
-                content_type = _AUDIO_CONTENT_TYPES.get(
-                    audio_path.suffix.lower(), "application/octet-stream"
+                self._send_audio_file(audio_path)
+                return
+
+            # Speaker reference clip (T9 UI gap, 2026-07-23): "Wrong speaker ID" had
+            # only an id + cluster size to judge from -- this returns a DIFFERENT
+            # segment sharing the same speaker_id so the reviewer can cross-check by
+            # ear. `exclude` (comma-separated ids) lets the client cycle through the
+            # cluster instead of always getting the same clip back.
+            if parsed.path == "/api/speaker_ref":
+                speaker_id = qs.get("speaker_id", [None])[0]
+                if not speaker_id:
+                    self.send_error(400, "missing speaker_id")
+                    return
+                exclude_ids = [x for x in (qs.get("exclude", [""])[0] or "").split(",") if x]
+                ref = _read(speaker_ref_segment, speaker_id, exclude_ids)
+                self._send_json({"ref": ref})
+                return
+
+            if parsed.path == "/api/speaker_ref_audio":
+                seg_id = qs.get("id", [None])[0]
+                if not seg_id:
+                    self.send_error(400, "missing id")
+                    return
+                # Scoped to ids present in `speakers` -- a legitimate clustered
+                # corpus segment, not an arbitrary-id/path audio server.
+                row = _read(
+                    lambda conn: conn.execute(
+                        "SELECT s.audio_path FROM speakers sp "
+                        "JOIN segments s ON s.id = sp.id WHERE sp.id = ?",
+                        [seg_id],
+                    ).fetchone()
                 )
-                data = audio_path.read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                if not row or not row[0]:
+                    self.send_error(404, "unknown id")
+                    return
+                audio_path = Path(row[0])
+                if not audio_path.exists():
+                    self.send_error(404, f"file missing on disk: {audio_path}")
+                    return
+                self._send_audio_file(audio_path)
                 return
 
             self.send_error(404)
@@ -878,8 +924,15 @@ _PAGE_HTML = r"""<!doctype html>
   #englishOnly { background: var(--bad); color: white; border: 2px solid #7a0000 !important; }
   #otherLanguage { background: var(--bad); color: white; border: 2px solid #7a0000 !important; }
   #multiSpeaker { background: var(--bad); color: white; border: 2px solid #7a0000 !important; }
-  #wrongSpeakerId { background: var(--warn); color: #1c1300; border: 2px solid #7a5c00 !important; }
   #flag { background: var(--warn); color: #1c1300; }
+  /* wrong-speaker-id checkbox (T9, 2026-07-23): a NOTE that rides along with
+     whatever decision is submitted, not its own terminal action -- unlike the
+     reject-style buttons above, ticking this must not force skip/reject on a
+     segment whose text is otherwise fine to verify. */
+  label.action-check { display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.9rem;
+                        font-weight: 500; padding: 0.5rem 0.9rem; border-radius: 6px; cursor: pointer;
+                        background: var(--panel-2); border: 2px solid var(--warn); color: var(--warn); }
+  label.action-check input { width: 1.05rem; height: 1.05rem; cursor: pointer; accent-color: var(--warn); }
   .hint { color: var(--dim); font-size: 0.74rem; margin-top: 0.8rem; }
   #done { display: none; color: var(--muted); }
   #done button { margin-top: 0.6rem; }
@@ -1040,6 +1093,11 @@ _PAGE_HTML = r"""<!doctype html>
   <div>
     <div class="card" id="review">
       <div class="meta" id="meta"></div>
+      <div id="speakerRefRow" style="display:none; align-items:center; gap:0.6rem; margin-bottom:0.6rem;">
+        <button class="pbtn" id="speakerRefBtn" type="button" title="Play another segment clustered under the same speaker_id, to cross-check by ear (T9)">🔊 Play another clip from this speaker</button>
+        <audio id="speakerRefPlayer" controls style="height:1.8rem;"></audio>
+        <span id="speakerRefStatus" style="color:var(--muted);font-size:0.8rem"></span>
+      </div>
       <div class="player-row">
         <audio id="player" controls></audio>
         <button class="pbtn" id="loopBtn" title="Loop playback">Loop</button>
@@ -1073,7 +1131,9 @@ _PAGE_HTML = r"""<!doctype html>
           <button class="action" id="englishOnly" title="Segment is English-only, not Cantonese -- rejects and records the reason">English only (E)</button>
           <button class="action" id="otherLanguage" title="Not HK Cantonese, not Mandarin/English (e.g. another dialect/language) -- rejects and records the reason">Other language (O)</button>
           <button class="action" id="multiSpeaker" title="Audio has more than one speaker -- rejects and records the reason (T9)">Multi-speaker (N)</button>
-          <button class="action" id="wrongSpeakerId" title="Audio is single-speaker but filed under the wrong speaker_id -- flags only, does NOT exclude (T9)">Wrong speaker ID (W)</button>
+          <label class="action-check" for="wrongSpeakerIdCheck" title="Audio is single-speaker but filed under the wrong speaker_id -- does NOT decide the segment on its own; tick this THEN press Verify/Skip/Reject as normal. A verified segment stays verified (text_verified=true, tier=gold) with this noted alongside for T9 re-clustering triage (T9)">
+            <input type="checkbox" id="wrongSpeakerIdCheck">Speaker ID looks wrong (W)
+          </label>
           <button class="action" id="flag">Flag issue (F)</button>
         </div>
         <div id="flag-box">
@@ -1127,6 +1187,7 @@ let current = null;
 let undoStack = [];
 let visitStack = [];   // ids of items shown this session, for Back navigation
 let reviewingFromHistory = false;
+let speakerRefShown = [];   // ids already played as a same-speaker reference clip this item (T9)
 let audioCtx = null;
 
 // Cantonese particles/fillers ASR commonly drops or mis-renders as a
@@ -1260,9 +1321,13 @@ async function refreshHistory() {
   for (const it of items) {
     const div = document.createElement('div');
     div.className = 'hist-item';
-    const bodyText = (it.decision === 'flagged' || (it.decision === 'rejected' && it.flag_reason))
-      ? (it.flag_reason || '(no reason given)')
-      : (it.reviewed_text || '(no text)');
+    const reasonIsPrimary = (it.decision === 'flagged' || (it.decision === 'rejected' && it.flag_reason));
+    let bodyText = reasonIsPrimary ? (it.flag_reason || '(no reason given)') : (it.reviewed_text || '(no text)');
+    // A flag_reason can now ride with 'verified'/'skipped' too (wrong_speaker_id via
+    // the T9 checkbox) -- surface it as a suffix instead of hiding it (2026-07-23).
+    if (!reasonIsPrimary && it.flag_reason) {
+      bodyText += ` [${it.flag_reason}]`;
+    }
     div.innerHTML =
       `<div class="hist-top"><span class="hist-decision ${it.decision}">${it.decision}</span><span>${it.source}</span></div>` +
       `<div class="hist-text">${escapeHtml(bodyText)}</div>`;
@@ -1450,14 +1515,34 @@ function renderItem(item) {
   document.getElementById('textPauseView').style.display = 'none';
   document.getElementById('pausePreviewNote').style.display = 'none';
 
+  // Speaker reference clip (T9 UI gap, 2026-07-23): exclude-list resets per
+  // item so "another clip" doesn't need to remember stale ids across segments.
+  speakerRefShown = [];
+  document.getElementById('speakerRefStatus').textContent = '';
+  document.getElementById('speakerRefPlayer').removeAttribute('src');
+  document.getElementById('speakerRefRow').style.display = item.speaker_id ? 'flex' : 'none';
+  // Wrong-speaker-id checkbox (T9, 2026-07-23): a note that rides along with
+  // whatever decision gets submitted -- reset per item, but pre-check it when
+  // reopening a segment (via history) that was already flagged this way.
+  document.getElementById('wrongSpeakerIdCheck').checked = item.flag_reason === 'wrong_speaker_id';
+
   const agreementCls = item.agreement < 0.65 ? 'low' : '';
   let metaHtml =
     `<span>${item.source}</span><span>${item.program || ''}</span>` +
     `<span>${item.duration_sec?.toFixed(1)}s</span>` +
     `<span class="agreement-pill ${agreementCls}">agreement ${item.agreement?.toFixed(2)}</span>`;
+  // speaker_id/speaker_seg_count (T9 UI gap, 2026-07-23): shown so "Wrong speaker ID"
+  // is an informed judgment (does this cluster size/id look plausible for this voice?)
+  // instead of a blind guess -- the button existed with no context to back it before.
+  metaHtml += item.speaker_id
+    ? `<span title="speaker.cluster assignment">speaker: ${escapeHtml(item.speaker_id)} (${item.speaker_seg_count ?? '?'} segs)</span>`
+    : `<span style="color:var(--dim)">speaker: unclustered</span>`;
   if (item.decision && item.decision !== 'pending') {
     metaHtml += `<span class="decision-pill ${item.decision}">${item.decision}</span>`;
-    if ((item.decision === 'flagged' || item.decision === 'rejected') && item.flag_reason) {
+    // No decision-type restriction (widened 2026-07-23) -- flag_reason can now land
+    // on 'verified'/'skipped' too (wrong_speaker_id via the T9 checkbox), not just
+    // 'flagged'/'rejected'.
+    if (item.flag_reason) {
       metaHtml += `<span style="color:var(--warn)">${escapeHtml(item.flag_reason)}</span>`;
     }
   }
@@ -1563,11 +1648,19 @@ document.getElementById('backBtn').onclick = goBack;
 async function submit(decision, flagReason) {
   if (!current) return;
   const text = document.getElementById('text').value;
+  // wrong-speaker-id checkbox (T9, 2026-07-23): a note that rides along with
+  // whichever decision is actually submitted, so a segment can be verified
+  // (text_verified=true, tier=gold) AND flagged for re-clustering triage in
+  // the same click -- it must NOT force skip/reject. An explicit flagReason
+  // (mandarin/english_only/other_language/not_single_speaker) always wins --
+  // those buttons are their own terminal call, the checkbox doesn't override it.
+  const wrongSpeakerId = document.getElementById('wrongSpeakerIdCheck').checked;
+  const effectiveFlagReason = flagReason || (wrongSpeakerId ? 'wrong_speaker_id' : null);
   await fetch('/api/submit', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      id: current.id, decision, text, flag_reason: flagReason || null,
+      id: current.id, decision, text, flag_reason: effectiveFlagReason,
       sample_batch: current.sample_batch || null, source: current.source || null,
     }),
   });
@@ -1597,14 +1690,45 @@ document.getElementById('mandarin').onclick = () => submit('rejected', 'mandarin
 // violations (CLAUDE.md Hard Constraint #1), not text-quality issues.
 document.getElementById('englishOnly').onclick = () => submit('rejected', 'english_only');
 document.getElementById('otherLanguage').onclick = () => submit('rejected', 'other_language');
-// T9 speaker-purity buttons (added 2026-07-17, must match NOT_SINGLE_SPEAKER_FLAG_REASON /
-// WRONG_SPEAKER_ID_FLAG_REASON in pipeline/nodes/calibrate.py): two separate buttons for two
-// different failure modes -- "multi-speaker" is a real audio defect (excludes, same as
-// Mandarin/reject), "wrong speaker ID" is a harmless metadata mislabel (flags only, audio
-// stays in the manifest).
+// T9 speaker-purity controls (multi-speaker button added 2026-07-17, must match
+// NOT_SINGLE_SPEAKER_FLAG_REASON in pipeline/nodes/calibrate.py; wrong-speaker-id
+// converted from its own button to a checkbox 2026-07-23 -- owner feedback: it's a
+// harmless metadata mislabel, NOT a reason to skip/reject a segment whose text is
+// otherwise fine, so it must ride along with whatever decision gets submitted
+// instead of being its own terminal action. See submit()'s effectiveFlagReason.
+// "multi-speaker" stays a real audio defect (excludes, same as Mandarin/reject) --
+// unlike wrong-speaker-id, a genuinely multi-speaker clip can never be verified.
 document.getElementById('multiSpeaker').onclick = () => submit('rejected', 'not_single_speaker');
-document.getElementById('wrongSpeakerId').onclick = () => submit('flagged', 'wrong_speaker_id');
 document.getElementById('undoBtn').onclick = undoInsert;
+
+// Speaker reference clip (T9 UI gap, 2026-07-23): "Wrong speaker ID" previously had
+// only an id + cluster size to go on -- this fetches and plays a DIFFERENT segment
+// from the same speaker_id so the reviewer can actually cross-check by ear. Each
+// click excludes ids already played this item, cycling through the cluster instead
+// of repeating the same clip.
+async function playSpeakerRef() {
+  if (!current || !current.speaker_id) return;
+  const btn = document.getElementById('speakerRefBtn');
+  const status = document.getElementById('speakerRefStatus');
+  btn.disabled = true;
+  status.textContent = 'loading…';
+  try {
+    const r = await fetch('/api/speaker_ref?' + qs({ speaker_id: current.speaker_id, exclude: speakerRefShown.join(',') }));
+    const { ref } = await r.json();
+    if (!ref) {
+      status.textContent = 'no other clip found for this speaker_id';
+      return;
+    }
+    speakerRefShown.push(ref.id);
+    const audio = document.getElementById('speakerRefPlayer');
+    audio.src = '/api/speaker_ref_audio?id=' + encodeURIComponent(ref.id);
+    audio.play().catch(() => {});
+    status.textContent = `${ref.duration_sec?.toFixed(1)}s · ${ref.source}${ref.program ? ' · ' + ref.program : ''}`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+document.getElementById('speakerRefBtn').onclick = playSpeakerRef;
 
 // ---- flag issue (4th decision, does not touch text_verified/tiers) ----
 function openFlagBox() {
@@ -1949,7 +2073,12 @@ document.addEventListener('keydown', (e) => {
   else if (e.key.toLowerCase() === 'e' && !inBox) { submit('rejected', 'english_only'); }
   else if (e.key.toLowerCase() === 'o' && !inBox) { submit('rejected', 'other_language'); }
   else if (e.key.toLowerCase() === 'n' && !inBox) { submit('rejected', 'not_single_speaker'); }
-  else if (e.key.toLowerCase() === 'w' && !inBox) { submit('flagged', 'wrong_speaker_id'); }
+  else if (e.key.toLowerCase() === 'w' && !inBox) {
+    // Toggles the checkbox rather than submitting -- wrong-speaker-id is a note,
+    // not a terminal decision; press Verify/Skip/Reject afterwards as normal.
+    const cb = document.getElementById('wrongSpeakerIdCheck');
+    cb.checked = !cb.checked;
+  }
   else if (e.key.toLowerCase() === 'f' && !inBox) { openFlagBox(); }
   else if (e.key === 'b' && !inBox) { document.getElementById('backBtn').click(); }
   else if (/^[1-4]$/.test(e.key) && !inBox && current) {

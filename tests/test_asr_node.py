@@ -111,6 +111,22 @@ def test_char_agreement_folds_arabic_and_fullwidth_digits_to_cjk():
     assert char_agreement(["有3個人", "有３個人"]) == 1.0
 
 
+def test_char_agreement_ignores_english_case_mismatch():
+    """Found 2026-07-24: sense_voice (CTC) consistently lowercases English spans
+    while qwen3_asr (AR/LM) properly-cases them, deflating agreement on case
+    alone for the identical underlying words -- same class of bug as the
+    punctuation-mismatch fix above (T33 backfill, DECISIONS.md)."""
+    ar_style = "It gave me confidence to speak English."
+    ctc_style = "it gave me confidence to speak english"
+    assert char_agreement([ar_style, ctc_style]) == 1.0
+
+
+def test_char_agreement_folds_fullwidth_latin_letters():
+    """Full-width Latin letters (an occasional ASR artifact, e.g. 'CＮＮ') must
+    normalize to standard ASCII before comparison."""
+    assert char_agreement(["CNN報道", "ＣＮＮ報道"]) == 1.0
+
+
 def test_char_agreement_normalization_is_comparison_only():
     """Normalization must not be visible in char_agreement's own inputs being
     mutated -- compute_agreement_row (tested separately) still stores the

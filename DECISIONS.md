@@ -1766,3 +1766,152 @@ tier beyond the 29-segment spot-check, only way to validate tier thresholds agai
 judgment) but is not a hard requirement and nothing else is gated on it. Moved to a new
 "🔵 Ongoing — owner-paced, not a blocker" section in `pending_task.md`; reviewed whenever
 the owner has free time, no fixed target.
+
+## 2026-07-23 — `ingest.download`: exclude live streams from the YouTube match-filter
+
+**Decision**: `_download_youtube_source()`'s yt-dlp `--match-filter` gained `!is_live`:
+`"!is_live & duration > 120 & duration < 14400"` (was `"duration > 120 & duration < 14400"`).
+
+**Rationale**: a currently-live video has no known duration at filter time, so the
+existing `duration < 14400` bound can't reject it — yt-dlp instead streams the live feed
+in real time, unbounded (`--max-filesize 500M` can't help either, since live/DASH
+manifests usually don't report a size upfront). Surfaced while exercising the new
+`hktv`/`radio` source categories. Deliberately does **not** exclude `was_live` — an ended
+broadcast has a real, known duration once it's over, and archived gov/edu session
+recordings (high-value per the source-expansion plan) are frequently `was_live`.
+
+## 2026-07-23 — `calibrate serve`: speaker cross-check UI + "wrong speaker ID" redesigned as a non-exclusive flag
+
+**Decision**: `calibrate serve`'s review UI gained a speaker-identity cross-check
+mechanism: `speaker_ref_segment()` (another clip from the same `speakers.speaker_id`
+cluster, ≥3s, excluding already-shown ids) plus `/api/speaker_ref` and
+`/api/speaker_ref_audio` endpoints, a speaker_id + cluster-size display, and a
+reference-clip player next to each review item.
+
+**"Wrong speaker ID" is a checkbox, not a button** — owner correction to the initial
+design (a button that submitted `decision='flagged'`/`'rejected'` directly, forcing the
+reviewer to skip/reject a segment just to note a clustering suspicion). A segment's
+`text` can be independently correct even when its `speaker_id` cluster assignment is
+wrong, so the checkbox now composes with any decision (`verified`/`skipped`/`rejected`):
+checking it sets `flag_reason='wrong_speaker_id'` alongside whatever `decision` value is
+submitted, without altering `record_decision()`'s existing per-decision side effects.
+
+**Related bug found and fixed**: `summary_stats()`'s flag-reason leaderboard (and the
+offline-mode JS overlay's equivalent) was scoped to
+`decision IN ('flagged', 'rejected')` — a filter that predates this checkbox and would
+have silently hidden any `wrong_speaker_id` flag now legitimately riding with
+`decision='verified'`. Widened both to `flag_reason IS NOT NULL` regardless of decision.
+7 new regression tests added (`tests/test_calibrate_node.py`, full file 95 passed).
+
+**Incident, self-caught and reverted same session**: while end-to-end smoke-testing the
+new checkbox+Verify flow against the real production catalog (not a scratch DB), a fake
+decision (`decision='verified'`, `text='test verified text'`,
+`flag_reason='wrong_speaker_id'`) was submitted against a real segment (`d94bd7f86d44`)
+and landed via `pipe calibrate flush-pending`, overwriting its `asr_agreement`/`tiers`
+rows. Reverted by recomputing the correct pre-corruption state with the pipeline's own
+pure functions (`compute_agreement_row()` against the real `asr_results` rows,
+`assign_tier()`) and writing it back directly; verified via read-back against all three
+affected tables. Lesson: future write-path smoke tests must target a throwaway id or a
+separate scratch DB, never a real production segment.
+
+## 2026-07-23/24 — T33: corpus-wide Simplified→Traditional-HK backfill (`asr_results`/`asr_agreement`/`tiers`)
+
+**Decision**: reconvert every active-model (`qwen3_asr`+`sense_voice`) `asr_results.text`
+row still containing Simplified characters to Traditional HK via OpenCC `s2hk`, then
+recompute `asr_agreement`/`tiers` for all affected non-gold ids.
+
+**Trigger**: owner asked why ASR text sometimes contains Simplified characters when both
+active workers' code (`pipeline/nodes/asr.py`, Qwen3ASRWorker/SenseVoiceWorker) already
+calls `self._cc.convert(text)` (`OpenCC("s2hk")`) at inference time. The *code* was
+correct; the problem was historical — a large fraction of the corpus predates that
+conversion code and was never reprocessed after it landed, and no dated DECISIONS.md
+entry could be found confirming the "2026-07-09/10 OpenCC backfills" referenced
+elsewhere ever ran corpus-wide.
+
+**Scope found**: scanning raw `asr_results` rows directly (not just the winning
+`best_text`) found **830,261 of 2,483,216 active-model rows (33.4%) contained Simplified
+characters** — over 2× the ~15.6% rate visible at the `best_text` level, because
+`sense_voice`'s native-Simplified output is dirty far more often per-model even when
+`qwen3_asr`'s cleaner candidate wins `best_text` and masks the problem in aggregate.
+20/198 (10.1%) human-verified (`text_verified=True`) rows were also affected.
+
+**Execution** (owner: "please backfill all the corpus"; full-file `corpus.duckdb`
+pre-image backup taken first, same backup→bulk-UPDATE→verify discipline as the
+2026-07-10 whisper_v3 backfill): 646,138 distinct affected ids. 59 gold ids —
+`asr_agreement.best_text` script-normalized in place only, `text_verified`/`tiers`
+untouched (reviewer-approved text is never silently overwritten). 646,079 non-gold ids —
+`asr_agreement` (best_text + agreement) recomputed via the real `compute_agreement_row()`
+from the now-fixed `asr_results`, `tiers` (`provenance='tier_assign'` rows) recomputed via
+the real `assign_tier()`. Took 4622.5s (830k individual `UPDATE` statements against
+DuckDB's columnar storage is the dominant cost).
+
+**Result — confirms a second-order bug**: **430,354 ids (66.6% of affected) shifted
+tier — 429,835 upgrades vs. only 519 downgrades.** `excluded→silver` 134,477 ·
+`bronze→silver` 120,005 · `excluded→bronze` 107,190 · `bronze→auto_gold` 39,720 ·
+`excluded→auto_gold` 24,097 · `silver→auto_gold` 4,346 (small downgrade tail: 331+94+92+1+1).
+**265,764 segments moved out of `excluded` alone.** Root cause: `char_agreement()`'s
+`_normalize_for_agreement()` strips punctuation and digit-folds but did not (at the time)
+normalize Simplified-vs-Traditional, so a segment where one active model emitted
+Simplified and the other Traditional for identical content got an artificially deflated
+cross-model agreement score — wrongly excluding or downgrading content that was actually
+fine. This was pure comparison-bug fallout, not a real quality difference.
+
+**Post-backfill verification caveats** (important — do not re-run a blind bulk pass on
+the residual): a naive re-scan using the same `OpenCC('s2t')` detector the backfill used
+found 91,452 "residual" rows, but a 20/20 manual sample showed **100% false positive** —
+`s2t` "corrects" characters that are already valid HK-Traditional (台/戶/搵/税/才) into
+non-HK generic-Traditional variants (臺/户/揾/稅/纔) that `s2hk` (the actual runtime
+conversion) correctly leaves alone; `s2t` is the wrong tool to use as a detector against
+HK-targeted text. Re-checking with `s2hk` itself as a self-consistent detector found a
+much smaller true residual (4,434/1,241,610 = 0.36% in `best_text`, 9,284/2,483,216 =
+0.37% in raw `asr_results`) — but even part of *that* tail is inflated by a genuine
+**OpenCC non-idempotency quirk**: `s2hk.convert()` is not a stable projection and can flip
+specific phrases in already-correct HK-Traditional text back toward Simplified via a
+phrase-dictionary lookup (confirmed live: id `6f480dd2a824`'s `best_text` already
+correctly read 肥皂**劇**, but re-running `s2hk.convert()` on that exact string produced
+肥皂**剧**). Treat the ~0.3–0.4% remainder as accepted residual noise; do not chase it
+with another blind bulk-conversion pass.
+
+## 2026-07-24 — T34: English-case + full-width-Latin normalization for `char_agreement()`
+
+**Decision**: extend `_normalize_for_agreement()` (`pipeline/nodes/asr.py`) to
+NFKC-normalize and lowercase before the existing punctuation-strip + digit-fold, then
+recompute `asr_agreement`/`tiers` corpus-wide for non-gold ids, same pattern as T33.
+
+**Trigger**: owner follow-up to T33 — "we should also normalize english and punctuation
+mark to make sure both asr output are consistent, please check and advise." Punctuation
+was already handled (Issue #20, 2026-07-13). English case was not: sampling confirmed
+`sense_voice` (CTC) consistently lowercases English spans (`"it gave me confidence to
+speak english"`) while `qwen3_asr` (AR/LM) properly-cases identical content (`"It gave me
+confidence to speak English."`) — the same comparison-bug mechanism as T33's
+Simplified-vs-Traditional mismatch, just for letter case. Also found a rare full-width-
+Latin-letter ASR artifact (e.g. "CＮ").
+
+**Execution**: a read-only dry-run (no writes) was run first to size the impact before
+committing to a corpus-wide write, following the scope-first pattern T33 established —
+projected 124,088 agreement changes / 43,029 tier shifts across 1,241,412 non-gold ids
+(198 gold ids out of scope, same `text_verified` precedent). Owner said "please proceed";
+the real backfill (full-file `corpus.duckdb` backup taken first) matched the dry-run
+exactly: **124,088 agreement value changes, 43,029 tier shifts (42,947 up / 82 down)** —
+`bronze→silver` 23,999 · `excluded→bronze` 9,141 · `silver→auto_gold` 8,204 ·
+`bronze→auto_gold` 951 · `excluded→silver` 638 · `excluded→auto_gold` 14 (down:
+`bronze→excluded` 59, `silver→bronze` 18, `silver→excluded` 5). Took 120.4s — much faster
+than T33 since this backfill only recomputes+upserts (no 830k-row individual-`UPDATE`
+step).
+
+**Combined T33+T34 manifest rebuild**: `manifest.export` re-run —
+**594,010 → 741,824 entries (+147,814), 1,328.6h → 1,680.2h, 8,682 → 8,705 speakers**
+(gold=197 auto_gold=351,491 silver=256,852 bronze=133,284). `report.build` re-run;
+`DATASET_REPORT.md` now shows 10/11 acceptance criteria PASS (only `text_verified` fails,
+expected — requires `--min-tier gold` scoping per CLAUDE.md). Updated
+`tests/test_catalog.py::test_manifest_build_matches_expected_corpus_totals`'s hardcoded
+baseline to the new verified totals per that test's own "update only after an
+intentional, verified `manifest.export` re-run" policy. Full suite 529/529 passed,
+`pipe catalog verify` 17/17 PASS.
+
+**Takeaway for future ASR-model additions**: any new ASR backend added to
+`ASR_MODELS`/`EXCLUDED_FROM_AGREEMENT` should have its raw output sample-checked against
+`_normalize_for_agreement()`'s current normalization set (punctuation, digit-width,
+Simplified/Traditional, Latin case/width) before being trusted for cross-model agreement
+— a systematic text-encoding difference from any single model will deflate agreement
+for every segment that model participates in, exactly as T33 and T34 both did.

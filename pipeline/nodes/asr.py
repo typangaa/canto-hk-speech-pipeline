@@ -363,10 +363,15 @@ def _normalize_for_agreement(text: str) -> str:
     docs/PIPELINE_REVIEW_2026-07-13.md §2 row 20 and §5 Q3-1): qwen3_asr (AR)
     infers punctuation from LM context while sense_voice (CTC) never emits it,
     so raw-text SequenceMatcher.ratio() systematically deflates cross-model
-    agreement on punctuation alone. Strip all Unicode punctuation (category
-    "P*", covers both ASCII and CJK marks) and fold Arabic/full-width digits to
-    CJK numerals before comparing. Never mutates stored text/best_text -- those
-    keep the original, unnormalized strings."""
+    agreement on punctuation alone. Also NFKC-normalize (folds full-width Latin
+    letters/digits to standard ASCII) and lowercase before comparing -- found
+    2026-07-24 that sense_voice's English spans are consistently lowercased
+    while qwen3_asr's are properly-cased, deflating agreement on case alone the
+    same way punctuation did (T33 backfill, DECISIONS.md). Strip all Unicode
+    punctuation (category "P*", covers both ASCII and CJK marks) and fold
+    Arabic/full-width digits to CJK numerals before comparing. Never mutates
+    stored text/best_text -- those keep the original, unnormalized strings."""
+    text = unicodedata.normalize("NFKC", text).lower()
     text = text.translate(_DIGIT_TO_CJK)
     return "".join(ch for ch in text if not unicodedata.category(ch).startswith("P"))
 

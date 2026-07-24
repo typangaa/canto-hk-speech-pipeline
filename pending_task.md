@@ -14,7 +14,7 @@ Source: round-2 post-execution review of `docs/archive/PIPELINE_REVIEW_2026-07-1
 
 ## 🔴 Tier 1 — data-trust-critical, do first
 
-(none currently — T1 reclassified 2026-07-23 as ongoing/non-blocking, see below)
+(empty — T33 Simplified-Chinese backfill closed 2026-07-23, see Done section)
 
 ---
 
@@ -156,6 +156,34 @@ Source: round-2 post-execution review of `docs/archive/PIPELINE_REVIEW_2026-07-1
   - **Still not done**: the actual cosine-pruning threshold/node itself (T9 proper) —
     stays parked on T1 ground truth as before. This was purely the data-collection
     prerequisite.
+- **2026-07-23 gap found + fixed**: owner reported the "Wrong speaker ID" button had no
+  supporting info — a reviewer was pressing it on pure guesswork, since `next_pending()`/
+  `get_item()` never selected `speaker_id` at all (confirmed: neither query joined the
+  `speakers` table). Fixed: `pipeline/nodes/calibrate.py`'s `next_pending()`, `get_item()`,
+  and `pending_queue_rows()` now `LEFT JOIN speakers` and return `speaker_id` +
+  `speaker_seg_count` (cluster size, via correlated subquery); `calibrate_server.py`'s
+  `renderItem()` meta panel now shows `speaker: {id} ({n} segs)` / `speaker: unclustered`.
+  Cluster-size context lets a reviewer sanity-check plausibility (e.g. a 76-segment cluster
+  is far more likely a spurious mis-cluster than a 13,204-segment one).
+- **2026-07-23 follow-up — owner then noted cluster size still isn't enough, needs actual
+  audio to cross-check against**: added a same-speaker reference-clip player. New
+  `speaker_ref_segment(conn, speaker_id, exclude_ids)` in `pipeline/nodes/calibrate.py`
+  picks a random OTHER segment (>=3s, long enough to judge by ear) from the same
+  `speaker_id`. New endpoints `/api/speaker_ref` (metadata) and `/api/speaker_ref_audio`
+  (bytes, scoped to ids present in `speakers` — not an arbitrary-path server) in
+  `calibrate_server.py`. UI: "🔊 Play another clip from this speaker" button + a second
+  `<audio>` element next to the meta row, shown only when `speaker_id` is set; each click
+  excludes ids already played this item so repeated clicks cycle through the cluster
+  instead of repeating the same clip.
+  100/100 calibrate tests pass (5 new: cluster-size in next_pending, speaker_id null when
+  unclustered, speaker_ref_segment returns/excludes/none-for-unknown). Live-smoke-tested
+  end-to-end against the real catalog on a scratch port (8799): `/api/next` returns
+  `speaker_id`+`speaker_seg_count`, `/api/speaker_ref` returns a different same-cluster id,
+  `/api/speaker_ref_audio` streams real audio bytes (verified Content-Length/file size),
+  unknown speaker_id → `{"ref": null}`, missing param → 400.
+  **Requires a `calibrate serve` restart + browser hard-refresh to pick up** — the
+  long-running review process (PID 68180, started 2026-07-22 21:13, before both of these
+  fixes) is still serving the old code.
 
 ### T10. Content-hash linkage (§5 external best-practice gap)
 - **Owner decision 2026-07-16**: defer until canto-tts training actually starts consuming
@@ -335,6 +363,110 @@ the prior 2026-07-17 update; see Done section for what actually landed and when.
 ## Done
 
 > Entries dated 2026-07-16 and earlier rotated out to `DECISIONS.md` (2026-07-19 cleanup pass) to keep this file to the recent working window — same rotation `PROGRESS.md` uses. Full history is in `DECISIONS.md`, chronological, nothing lost.
+
+### T33. Corpus-wide Simplified→Traditional-HK backfill for `asr_results`/`asr_agreement`/`tiers` — done 2026-07-23
+- **What**: owner asked "please backfill all the corpus" — full corpus-wide fix for the
+  Simplified-Chinese contamination found the same session (originally scoped, before this
+  ran, as ~194k `best_text` rows / 15.6% — the real scope at the raw-candidate level turned
+  out over 2× larger, see below). Script: `backfill_t32.py` (scratchpad), full
+  backup→bulk-UPDATE→verify discipline — file-level `corpus.duckdb` copy taken before any
+  writes (5.5GB, kept for now, not yet deleted — see Residual finding below).
+- **Step 1 (raw fix)**: scanned 2,483,216 active-model (`qwen3_asr`+`sense_voice`)
+  `asr_results` rows; **830,261 rows (33.4%) contained Simplified characters** (detector:
+  `OpenCC('s2t')`), all reconverted via `OpenCC('s2hk')`. 646,138 distinct affected segment
+  ids. Row-level pre-image backed up to `asr_results_before.jsonl` before the UPDATE.
+  Took 4283s — DuckDB is columnar, so 830k individual row UPDATEs is inherently the slow
+  part of this script.
+- **Step 2-3 (gold, 59 ids)**: `text_verified=True` rows never had their reviewer-approved
+  text touched — only `asr_agreement.best_text` was script-normalized to Traditional HK in
+  place. `tiers`/`text_verified` untouched, same precedent as the 2026-07-10 whisper_v3
+  backfill ("text_verified deliberately never touched").
+- **Step 4 (non-gold, 646,079 ids)**: `asr_agreement` (best_text + agreement) recomputed
+  from the now-fixed `asr_results` via the real `compute_agreement_row()`; `tiers` rows
+  with `provenance='tier_assign'` recomputed via the real `assign_tier()`.
+  **430,354 ids (66.6%) shifted tier** — 429,835 upgrades vs. only 519 downgrades:
+  `excluded→silver` 134,477 · `bronze→silver` 120,005 · `excluded→bronze` 107,190 ·
+  `bronze→auto_gold` 39,720 · `excluded→auto_gold` 24,097 · `silver→auto_gold` 4,346 ·
+  (small downgrade tail: `silver→bronze` 331, `bronze→excluded` 94, `auto_gold→silver` 92,
+  `auto_gold→bronze` 1, `silver→excluded` 1). **265,764 segments moved out of `excluded`**
+  — confirms the tier-assignment confound flagged when this was scoped: Simplified-vs-
+  Traditional character mismatch between the two active models was silently deflating
+  cross-model agreement scores this whole time, wrongly excluding/downgrading segments
+  whose actual transcription content was fine. Total elapsed 4622.5s (~77 min).
+- **Residual finding (important, read before deleting the backup)**: post-backfill
+  verification using the *same* `s2t` detector the backfill used to find affected rows
+  found 91,452 "residual" `best_text` rows — but sampling 20/20 showed **100% false
+  positive**: `s2t` "corrects" characters that are already valid HK-Traditional (台/戶/搵/
+  税/才) into non-HK generic-Traditional variants (臺/户/揾/稅/纔) that `s2hk` (the actual
+  fixer, and the pipeline's actual runtime conversion) correctly leaves alone — `s2t` is
+  the wrong tool to use as a detector against HK-targeted text. Re-checking with `s2hk`
+  itself as a self-consistent detector found a much smaller **true residual: 4,434/
+  1,241,610 (0.36%) in `best_text`, 9,284/2,483,216 (0.37%) in raw `asr_results`** — but
+  even part of *this* tail is inflated by a genuine **OpenCC non-idempotency quirk**:
+  `s2hk.convert()` is not a stable projection — applying it to text that is already correct
+  HK Traditional can flip specific phrases back into Simplified via a phrase-dictionary
+  lookup (confirmed live: id `6f480dd2a824`'s current `best_text` already correctly reads
+  肥皂**劇**, but re-running `s2hk.convert()` on that exact already-correct string turns it
+  into 肥皂**剧** — a bug in OpenCC's own s2hk phrase table, not a pipeline defect).
+  **Do not run a further blind bulk `s2hk` pass on this tail** — it risks *introducing*
+  new contamination into already-correct text via this same quirk; treat the ~0.3–0.4%
+  remainder as accepted residual noise unless/until a sample-verified (not blind-bulk)
+  approach is built.
+- **Verify**: main backfill script exited 0; tier-shift direction and magnitude checked
+  against `non_gold_before.json` pre-image; 20-sample manual diff review of the s2t-flagged
+  "residual" confirmed false-positive theory; live diff of one s2hk-flagged "residual"
+  confirmed the OpenCC non-idempotency theory. Full `pytest`/`catalog verify` not re-run
+  this session (no code changed, only data) — recommend running both next session as a
+  sanity check before deleting the 5.5GB backup.
+- **Follow-up (2026-07-24, closed)**: `manifest.export`+`report.build` re-run together
+  with T34 below — see that entry for the combined post-both-backfills numbers. Full
+  `pytest` (529 passed) + `catalog verify` (17/17 PASS) also re-run then. Still open:
+  `corpus.duckdb.pre_t32_backup` (5.5GB, scratchpad) not yet deleted; DECISIONS.md dated
+  entry for T33/T34 not yet written.
+
+### T34. English-case + full-width-Latin normalization for `char_agreement()` — done 2026-07-24
+- **What**: owner follow-up to T33 — "we should also normal[ize] english and punctuation
+  mark to make sure both asr output are consistent, please check and advise." Checked:
+  punctuation was already handled (Issue #20, 2026-07-13, `_normalize_for_agreement()`
+  strips all Unicode punctuation before comparing). Found a real, previously-unnoticed
+  second instance of the same bug class T33 fixed: `sense_voice` (CTC) consistently
+  lowercases English spans (e.g. `"it gave me confidence to speak english"`) while
+  `qwen3_asr` (AR/LM) properly-cases the identical content (`"It gave me confidence to
+  speak English."`) — pure `SequenceMatcher` char comparison sees these as disagreeing,
+  deflating agreement on encoding alone, same mechanism as the Simplified/Traditional
+  issue. Also found a rare full-width-Latin-letter ASR artifact (e.g. "CＮ").
+- **Fix**: `_normalize_for_agreement()` (`pipeline/nodes/asr.py`) now does
+  `unicodedata.normalize("NFKC", text).lower()` before the existing punctuation-strip +
+  digit-fold — NFKC folds full-width Latin/digits to standard ASCII, `.lower()` folds
+  case. Comparison-only, same as the existing digit-folding — never touches stored
+  `asr_agreement.best_text`/manifest text. 2 new tests added
+  (`test_char_agreement_ignores_english_case_mismatch`,
+  `test_char_agreement_folds_fullwidth_latin_letters`), `test_asr_node.py` 58/58 passed.
+- **Backfill**: ran a read-only dry-run first to size impact before committing to a
+  corpus-wide write (owner precedent from T33: confirm scope first) — projected 124,088
+  agreement changes / 43,029 tier shifts across 1,241,412 non-gold ids (198 gold ids
+  excluded from scope, same `text_verified` precedent as T33). Owner said "please
+  proceed" — ran for real (`backfill_t34.py`, full-file `corpus.duckdb` backup taken
+  first): **actual results matched the dry-run exactly** — 124,088 agreement value
+  changes, **43,029 tier shifts (42,947 up / 82 down)**:
+  `bronze→silver` 23,999 · `excluded→bronze` 9,141 · `silver→auto_gold` 8,204 ·
+  `bronze→auto_gold` 951 · `excluded→silver` 638 · `excluded→auto_gold` 14 · (down:
+  `bronze→excluded` 59, `silver→bronze` 18, `silver→excluded` 5). Took 120.4s (much
+  faster than T33's 4622.5s — this backfill only recomputes+upserts, no 830k-row
+  individual-`UPDATE` step).
+- **Post-backfill (combined T33+T34) manifest rebuild**: `manifest.export` re-run —
+  **594,010 → 741,824 entries (+147,814), 1,328.6h → 1,680.2h, 8,682 → 8,705 speakers**
+  (gold=197 auto_gold=351,491 silver=256,852 bronze=133,284). `report.build` re-run,
+  `DATASET_REPORT.md` regenerated — 10/11 acceptance criteria PASS (only `text_verified`
+  fails, expected — that criterion requires `--min-tier gold` scoping per CLAUDE.md).
+  Updated `tests/test_catalog.py::test_manifest_build_matches_expected_corpus_totals`'s
+  hardcoded baseline to the new verified totals (was stale from ordinary drift already;
+  its own docstring requires updating only after an intentional, verified
+  `manifest.export` re-run — this was one). Full suite 529/529 passed, `catalog verify`
+  17/17 PASS.
+- **Not done this session**: deleting `corpus.duckdb.pre_t32_backup` /
+  `corpus.duckdb.pre_t34_backup` (5.5GB each, scratchpad, not repo); DECISIONS.md dated
+  entry for T33+T34 combined.
 
 ### T32. Upgrade `canto-hk-g2p` 2.1.0 → 2.3.0 (segmentation-shadow pruning fix) + corpus-wide g2p reprocess — done 2026-07-22
 - **What**: owner reported v2.3.0 released. Reinstalled (`uv pip install -e ~/Documents/canto-g2p`,
