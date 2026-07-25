@@ -43,7 +43,7 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-HIGH_AGREEMENT_THRESHOLD = 0.80  # CLAUDE.md's stated ASR-agreement quality bar --
+HIGH_AGREEMENT_THRESHOLD = 0.80  # the documented ASR-agreement quality bar --
                                  # an import-eligibility pre-filter, NOT the final
                                  # tier cutoff (tier.assign's own SILVER_AGREE_MIN
                                  # is looser, 0.65, and still applies downstream).
@@ -291,8 +291,8 @@ async def run_recover_orphans(*, conn=None, limit: int | None = None) -> dict:
 # (the old single/dual-model ASR and the old scripts/03b_acoustic_pregate.py
 # SNR formula). The current 3-model ASR ensemble (canto_ft/qwen3_asr/
 # sense_voice) measurably outperforms the legacy ASR (qwen3_asr ~0.4% CER on
-# calibration samples vs 17-36% for the others -- see CLAUDE.md's "ASR
-# strategy"), so a segment the legacy pipeline rejected for low ASR agreement
+# calibration samples vs 17-36% for the others -- see the corpus-pipeline
+# skill's "ASR strategy"), so a segment the legacy pipeline rejected for low ASR agreement
 # may well pass under the current models. Rather than delete this bucket,
 # re-admit it into `segments` (NO pre-seeded ASR text -- the whole point is a
 # clean re-transcription, not reuse of the old candidates) so it flows

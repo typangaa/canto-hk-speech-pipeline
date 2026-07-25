@@ -17,8 +17,8 @@ These are not threshold filters; a segment that fails any is structurally unusab
 
 > **`text_verified` is not a corpus-inclusion gate** (corrected 2026-07-24 — removed as an
 > acceptance criterion, see CLAUDE.md/DECISIONS.md same date). The verification-confidence
-> **tier system** (`tier.assign` — `auto_gold`/`silver`/`bronze`, see CLAUDE.md's "Two tier
-> axes") is the pipeline's actual substitute for exhaustive per-segment human review — a
+> **tier system** (`tier.assign` — `auto_gold`/`silver`/`bronze`, see the `corpus-pipeline`
+> skill's "Two tier axes") is the pipeline's actual substitute for exhaustive per-segment human review — a
 > segment does not need `text_verified: true` to enter the manifest, only `filters.pass`,
 > a passing G2P `valid_fraction`, and a non-`excluded` tier. `text_verified` still gates
 > the `gold` tier specifically and still prioritises calibration ordering (§4 below).
@@ -86,7 +86,8 @@ assert 2.0 <= sorted(scores)[50] <= 4.5, "DNSMOS median suspicious"
 | Per-model confidence | advisory | Stored, not a hard gate (single-model confidence is unreliable for `yue`) |
 
 **Rationale**: This project runs **multiple** ASR models per segment and a human
-calibrates the canonical text (see `CLAUDE.md` ASR strategy and `KNOWN_ISSUES.md §9`).
+calibrates the canonical text (see the `corpus-pipeline` skill's "ASR strategy" and
+`KNOWN_ISSUES.md §9`).
 Single-model confidence is a poor gate for Cantonese — base Whisper is overconfident on
 Mandarin-form output and unreliable on `yue`. Cross-model **agreement** is a far better
 signal: when independent models converge, the transcript is likely correct; when they
@@ -121,7 +122,7 @@ or noisy speech → lower.
 
 **Rationale**: Cantonese speakers code-switch English naturally (e.g., "call 佢" or "email 返 你"). A ratio up to 30% is acceptable because the TTS should learn to handle this. Above 30%, the segment is likely from an English-dominant context unsuitable for Cantonese TTS.
 
-**Note on English tokens in Jyutping**: canto-hk-g2p passes English words through unchanged rather than bracket-placeholder tokenising them (see `CLAUDE.md` "Issue 1 — G2P tool history"). The TTS training procedure must handle raw English tokens mixed into the Jyutping string.
+**Note on English tokens in Jyutping**: canto-hk-g2p passes English words through unchanged rather than bracket-placeholder tokenising them (see `CLAUDE.md`'s G2P-tooling gotcha). The TTS training procedure must handle raw English tokens mixed into the Jyutping string.
 
 #### Mandarin Ratio
 

@@ -21,8 +21,8 @@ do is always safe and fast -- it just no-ops. This is what makes "always run
 the full chain" a reasonable default instead of requiring the caller to
 figure out which rounds actually have work.
 
-Round design (see docs/REARCHITECTURE_IMPLEMENTATION_PLAN.md / CLAUDE.md's
-node table for the full table-level read/write map each round's grouping
+Round design (see docs/REARCHITECTURE_IMPLEMENTATION_PLAN.md / the
+corpus-pipeline skill's node map for the full table-level read/write map each round's grouping
 was checked against):
 
   1. ingest.commit          solo   (raw_files -- must land before anything

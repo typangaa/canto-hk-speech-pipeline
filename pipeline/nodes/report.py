@@ -2,7 +2,7 @@
 pipeline/nodes/report.py
 report.build DAG node -- ports scripts/10_report.py's dataset-statistics report
 onto a live catalog read, replacing its two stale inputs: (1) a hand-maintained
-ACCEPT dict that drifted out of sync with CLAUDE.md's Acceptance Criteria table
+ACCEPT dict that drifted out of sync with the documented Acceptance Criteria
 (DNSMOS/SNR bars were tightened since the legacy script was written), and
 (2) reading metadata/manifest.jsonl off disk, which only reflects whatever the
 LAST `manifest.export` run captured -- stale the moment any catalog table
@@ -16,24 +16,25 @@ except config; no catalog writer connection is ever opened (run_manifest_build
 uses connect_ro() internally) -- this node is read-only against the catalog
 and only ever writes metadata/DATASET_REPORT.md.
 
-11 acceptance criteria (CLAUDE.md "Acceptance Criteria" section) are checked
+11 acceptance criteria (the corpus-pipeline skill's "Acceptance criteria"
+section mirrors this node's ACCEPT dict) are checked
 here, not the legacy script's 9 -- the legacy ACCEPT dict defined
 single_speaker_pct and jyutping_valid_rate_min but never actually added either
 to its own `checks` list (a real bug: 2 of the 11 declared thresholds were
-silently never evaluated). This version checks all 11 named in CLAUDE.md, with
+silently never evaluated). This version checks all 11, with
 one deliberately reported as a non-boolean/non-PASS-FAIL "honest" note rather
 than a faked result:
 
   - single-speaker segments: guaranteed by pipeline DESIGN (VAD-cut
     segmentation always runs *within* a single diarization-detected speaker
-    turn -- CLAUDE.md hard constraint #5), not re-verified per-segment from
+    turn -- CLAUDE.md hard constraint 5), not re-verified per-segment from
     catalog data at report time -- there is no per-segment "how many speakers
     are actually in this clip" column to check independently. Reported as a
     design-guarantee note, not a PASS/FAIL line, so it is never confused with
     the 10 criteria that ARE computed from live data.
 
-  - text_verified: removed as an acceptance criterion 2026-07-24 (CLAUDE.md /
-    DECISIONS.md same date) -- the manifest-eligible pool intentionally
+  - text_verified: removed as an acceptance criterion 2026-07-24
+    (DECISIONS.md same date) -- the manifest-eligible pool intentionally
     includes non-human-verified statistical tiers (auto_gold/silver/bronze --
     see pipeline/nodes/tier.py's module docstring) as the pipeline's designed
     substitute for exhaustive human review, so requiring corpus-wide 100%
@@ -78,13 +79,13 @@ from datetime import date
 log = logging.getLogger(__name__)
 
 # Duplicated from pipeline/nodes/g2p.py's JYUTPING_TOKEN (CLAUDE.md hard
-# constraint #8) rather than imported -- see module docstring above.
+# constraint 8) rather than imported -- see module docstring above.
 JYUTPING_TOKEN = re.compile(r"^[a-z]+[1-6]$")
 
-# Acceptance criteria thresholds -- CLAUDE.md's "Acceptance Criteria" table is
-# the single source of truth; keep this dict in sync with it, not the other
-# way around (the legacy scripts/10_report.py's ACCEPT dict is what drifted
-# out of sync with CLAUDE.md and is why this node exists).
+# Acceptance criteria thresholds -- THIS DICT is the single source of truth;
+# the corpus-pipeline skill's "Acceptance criteria" table mirrors it, not the
+# other way around (the legacy scripts/10_report.py's ACCEPT dict is what
+# drifted out of sync with the prose docs and is why this node exists).
 ACCEPT = {
     "total_hours_min": 100.0,
     "speakers_min": 100,
@@ -214,7 +215,7 @@ def generate_report(entries: list[dict], *, min_tier: str | None = None) -> tupl
         "",
         "## Acceptance Criteria",
         "",
-        "(CLAUDE.md \"Acceptance Criteria\" table is the source of truth for these 11 rows;"
+        "(pipeline/nodes/report.py's ACCEPT dict is the source of truth for these 11 rows;"
         " see this node's module docstring for how each is computed. `text_verified` is not"
         " one of them -- see the Summary table above and the module docstring for why.)",
         "",
@@ -291,7 +292,7 @@ def run_report_build(*, min_tier: str | None = None) -> dict:
     no orchestrator conn= injection: this is a cheap, read-mostly, file-writing
     node, not a GPU batch node). Rebuilds the manifest-eligible pool fresh from
     the catalog on every call (via run_manifest_build), computes the 11
-    CLAUDE.md acceptance criteria against it, and writes
+    the ACCEPT acceptance criteria against it, and writes
     metadata/DATASET_REPORT.md.
 
     min_tier: optional passthrough to manifest.build's tier-cut convention

@@ -147,9 +147,10 @@ def test_generate_report_min_tier_note_in_markdown():
     assert "min_tier=gold" in md
 
 
-def test_accept_thresholds_match_claude_md_current_values():
+def test_accept_thresholds_match_documented_current_values():
     """Guards against ACCEPT drifting stale the same way scripts/10_report.py's
-    ACCEPT dict did (CLAUDE.md's Acceptance Criteria table is the SSOT)."""
+    ACCEPT dict did. This dict is the executable SSOT; the corpus-pipeline
+    skill's Acceptance Criteria table mirrors it."""
     assert ACCEPT["dnsmos_p50_min"] == 3.2
     assert ACCEPT["snr_p50_min"] == 30.0
     assert ACCEPT["jyutping_valid_rate_min"] == 0.99

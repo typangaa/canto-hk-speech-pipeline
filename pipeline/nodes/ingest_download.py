@@ -17,7 +17,7 @@ acceptable archival practice regardless of target codec, (b) a stereo-to-
 mono downmix ahead of any further lossy pass risks phase cancellation in
 the 0-8kHz speech band, (c) DNSMOS penalizes re-compressed audio even when
 perceptually transparent, biasing Stage-6 filter yield downward. See
-CLAUDE.md's documented raw naming convention (`{date}_{slug}_{id}.webm`),
+the pipeline-node skill's raw naming convention (`{date}_{slug}_{id}.webm`),
 which already assumed a native container — the WAV-everything behaviour
 was the deviation, not the other way around.
 

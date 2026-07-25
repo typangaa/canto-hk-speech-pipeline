@@ -88,7 +88,7 @@ reconciliation 三段式:Δt<80ms → 標點無聲學根據;80–350ms → short
   映射**,對齊結果寫返原文座標。
 - **寫**:新表 `alignments`:`id`, `chars`(JSON `[[char, start_sec, end_sec], ...]`,
   原文 offset 對齊),`model`, `provenance`。
-- **GPU 紀律**:同其他 GPU model sequentially-exclusive(CLAUDE.md caveat 2);
+- **GPU 紀律**:同其他 GPU model sequentially-exclusive(`corpus-pipeline` skill caveat 2);
   兩卡 shard 跟 `shard_rows_round_robin` 現成 pattern。
 - **Pilot 先行**:`--limit 200` 實跑,人手抽 10 段核對 char timestamp 合理性
   (特別係 code-switching 段 + word-level 輸出對中文係咪逐字),先至開全量。

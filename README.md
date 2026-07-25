@@ -11,7 +11,7 @@ A reproducible data pipeline for building a **Hong Kong Cantonese speech corpus*
 The pipeline runs as a **catalog-driven DAG** (`pipeline/` package) — every stage is a
 `python -m pipeline.cli run <node.name>` call, and every stage's input/output is a table
 in `metadata/corpus.duckdb` (the single source of truth), not a chain of numbered scripts.
-See `CLAUDE.md`'s "Pipeline Architecture (Current)" section for the full node table
+See the `corpus-pipeline` skill (`.claude/skills/corpus-pipeline/SKILL.md`) for the full node table
 (`ingest.download` → `segment.diarize`/`segment.vad_cut` → `asr.transcribe` →
 `filter.*`/`g2p`/`speaker.*`/`tier.assign` → `manifest.build`/`manifest.export`, plus the
 label suite). Every node is idempotent — discovery is a SQL anti-join against

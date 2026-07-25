@@ -187,7 +187,8 @@ interim ASR-only entries.
 
 **Constraint**: none — **not** an acceptance criterion (removed 2026-07-24, CLAUDE.md/
 DECISIONS.md same date). The corpus's actual inclusion gate is the verification-
-confidence tier (`gold`/`auto_gold`/`silver`/`bronze`, see CLAUDE.md "Two tier axes"),
+confidence tier (`gold`/`auto_gold`/`silver`/`bronze`, see the `corpus-pipeline` skill's
+"Two tier axes"),
 which substitutes statistical cross-model agreement + DNSMOS for exhaustive human
 review. `text_verified: true` is required only to reach the `gold` tier specifically.
 
@@ -231,7 +232,7 @@ Jyutping romanisation with tone numbers. Space-separated, one token per syllable
   is Cantonese-tokens-only (`pipeline/nodes/g2p.py::_convert_for_moss()` filters
   `lang == "yue"`). For English/punctuation kept inline (code-switch alignment), use
   `jyutping_cs` below instead. (canto-hk-g2p itself does not tokenise or bracket English
-  letter-by-letter — see `CLAUDE.md` "Issue 1 — G2P tool history" — the dropping is this
+  letter-by-letter — see `CLAUDE.md`'s G2P-tooling gotcha — the dropping is this
   field's own filtering, not a library limitation.)
 - No empty tokens
 - Reject the segment if more than 5% of tokens fail the regex (Hard Constraint 8)

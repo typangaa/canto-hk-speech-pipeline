@@ -3,8 +3,8 @@
 > **2026-07-19**: 文件瘦身 —— Problem statement、empirical finding、design detail(22
 > call site inventory、estimate table)、逐日 "What was implemented" 執行記錄全部搬去
 > `docs/archive/ORCHESTRATOR_PLAN_DESIGN_DETAIL.md`,本檔淨留 status + 仲有效嘅
-> "What's left"。日常用法/caveat 見 `CLAUDE.md` "Concurrency — `pipe run-many`" 一節
-> (權威來源)。
+> "What's left"。日常用法/caveat 見 `corpus-pipeline` skill 嘅 "Concurrency — `pipe run-many`"
+> 一節(權威來源)。
 
 Status: **23/23 call sites done — every node function that opens its own
 `connect()` now accepts `conn=`, `pipe run-many` VALIDATED LIVE, running since
@@ -28,7 +28,7 @@ the day-by-day implementation log (2026-07-06, 2026-07-07 ×2) are archived at
   many/oversubscribed) rather than derived from a formula — revisit if
   the workload mix changes materially (e.g. once decode cost per segment
   shifts with FLAC vs. WAV masters).
-- ~~Docs: `CLAUDE.md` doesn't yet mention `run-many`~~ — done; `CLAUDE.md`'s
+- ~~Docs: nothing documented `run-many`~~ — done; the `corpus-pipeline` skill's
   "Concurrency — `pipe run-many`" section now documents usage + both known
   concurrency caveats (large-discovery-query starvation, same-device
   cross-model starvation).

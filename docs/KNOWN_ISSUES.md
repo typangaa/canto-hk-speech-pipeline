@@ -49,8 +49,8 @@ if not ok:
 **Do not use `ToJyutping` either** — it handles English letter-by-letter
 (`"send"` → `[S][E][N][D]`), which breaks TTS alignment differently but just as badly.
 The current, correct tool is **canto-hk-g2p** (`github.com/typangaa/canto-hk-g2p`,
-Rust-core, passes English through unchanged, expands numbers/dates) — see `CLAUDE.md`
-"Issue 1 — G2P tool history" and the `g2p` DAG node (`pipeline/nodes/g2p.py`). Regex
+Rust-core, passes English through unchanged, expands numbers/dates) — see `CLAUDE.md`'s
+G2P-tooling gotcha and the `g2p` DAG node (`pipeline/nodes/g2p.py`). Regex
 validation (`^[a-z]+[1-6]$` per token, ≥95% pass rate) is still mandatory regardless of
 tool, since any G2P library can regress silently.
 
@@ -216,7 +216,7 @@ log.info(f"ASR model: {MODEL_ID}")
 - Fails on casual speech inputs
 
 **Required mitigation**:
-1. Actively track domain and style per segment (CLAUDE.md §manifest schema)
+1. Actively track domain and style per segment (`docs/MANIFEST_SCHEMA.md`)
 2. Set minimum diversity targets before accepting the corpus:
    - ≥ 3 distinct sources
    - ≥ 3 distinct domains
@@ -305,8 +305,8 @@ non-autoregressive, `language="yue"`, emits Simplified → converted to Traditio
 via OpenCC). Neither active model is Whisper-derived, so the `language="yue"` decoder
 collapse described above does not apply to them — but the general lesson (never trust
 a single ASR output; use cross-model agreement + human calibration) still fully applies
-and is why the project still runs two models per segment. See `CLAUDE.md`'s "ASR
-strategy" section for current details; the `initial_prompt` technique below was
+and is why the project still runs two models per segment. See the `corpus-pipeline`
+skill's "ASR strategy" section for current details; the `initial_prompt` technique below was
 specific to steering the retired Whisper-family models and is kept here only as a
 historical technique reference, not current guidance:
 
