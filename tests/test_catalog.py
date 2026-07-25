@@ -338,8 +338,22 @@ def test_manifest_build_matches_expected_corpus_totals(catalog_conn):
     # speaker diversity). count/hours/tier distribution are unaffected -- this is a
     # pure speaker_id-source change, re-verified via a fresh manifest.build run per this
     # docstring's own update policy above (8718 -> 11419).
+    # BASELINE_SPEAKERS DROPPED 2026-07-25 (T39 Phase 2, docs/SPEAKER_RECLUSTER_PLAN.md):
+    # cluster_embeddings()'s old single-stage per-source flat clustering (threshold too
+    # tight to merge genuine same-speaker pairs, PLUS a >12,000-embedding sample-then-
+    # assign fallback with no distance threshold for the argmax-assigned remainder) was
+    # measured 6.9x over-split on 29 diarization-proven single-speaker files. Replaced
+    # with two-stage clustering (within-recording group -> global cross-source link,
+    # cannot-link on recording_key, corpus-wide STAGE2_MAX_GROUPS_EXACT=90,000 fallback
+    # triggered at the real 117,902-group scale). Corpus-wide re-cluster, re-verified via
+    # a fresh manifest.export run per this docstring's own update policy: over-split on
+    # the (now 38, corpus grew since the original 29) known single-speaker files dropped
+    # 205->71 segments' worth of distinct speaker_id (5.39x -> 1.87x -- a large
+    # improvement, though short of the plan doc's stated <=1.2x target; see DECISIONS.md
+    # 2026-07-25 T39 entry for the full residual-over-split discussion). count/hours/tier
+    # distribution unaffected -- pure speaker_id re-clustering (11419 -> 5458).
     BASELINE_COUNT = 746474
-    BASELINE_SPEAKERS = 11419
+    BASELINE_SPEAKERS = 5458
     BASELINE_GOLD = 197
     BASELINE_AUTO_GOLD = 369819
     BASELINE_SILVER = 257926

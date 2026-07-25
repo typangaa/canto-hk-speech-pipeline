@@ -51,14 +51,21 @@ Design decisions and rationale
     speakers — each always writes its full row, so INSERT OR REPLACE never
     clobbers a column the other node owns.
 
-(c) speaker.cluster recomputes the whole source every run
+(c) speaker.cluster recomputes the whole scope every run
     Agglomerative clustering is a global, order-dependent algorithm. Adding
     even one new embedding can shift every cluster boundary. Incremental
     per-item discovery makes no sense here: the only correct strategy is to
-    reload all embeddings for a source and recluster from scratch. This
-    mirrors the legacy script's behaviour (which always reclusters on every
+    reload every in-scope embedding and recluster from scratch. This mirrors
+    the legacy script's behaviour (which always reclusters on every
     invocation) and is safe because ``upsert_rows`` does ``INSERT OR REPLACE``,
-    so stale rows are simply overwritten.
+    so stale rows are simply overwritten. T39 Phase 2 (2026-07-25,
+    docs/SPEAKER_RECLUSTER_PLAN.md) changed what "scope" means: originally
+    each source was an independent flat-clustering boundary; now Stage 1
+    groups within a recording and Stage 2 links every group globally across
+    every source in scope, so the same presenter appearing on two sources
+    lands in one speaker_id. ``sources=`` still restricts which segments are
+    loaded (e.g. a single-source pilot), it just no longer creates a
+    clustering boundary between sources both present in scope.
 
 (d) Golden-parity note
     Because speaker.embed writes exactly the same sidecar files (same path
@@ -610,14 +617,54 @@ def worker_main() -> None:
 
 
 # ===========================================================================
-# speaker.cluster
+# speaker.cluster -- T39 Phase 2 (docs/SPEAKER_RECLUSTER_PLAN.md): two-stage
+# clustering. Stage 1 groups embeddings within a single recording (free tag
+# grouping where legacy diarization tags survive, else exact agglomerative
+# clustering scoped to that one recording -- always cheap, since every segment
+# in a recording shares one mic/room/channel). Stage 2 links those
+# recording-speaker groups globally, across every source in scope, subject to
+# a cannot-link constraint (two groups from the same recording are, by
+# diarization's own evidence, different people and must never merge). This
+# replaces the old single-stage per-source flat clustering, whose
+# distance_threshold=0.25 (cosine >= 0.75 merge) sat far above the corpus's
+# measured 0.55 operating point and whose >12,000-embedding sample-then-assign
+# fallback produced ~2-3-point "centroids" with no rejection option --
+# together a measured 6.9x speaker_id over-split (see plan doc §1.4).
 # ===========================================================================
 
-# Agglomerative clustering is O(n^2) memory. Above this threshold we cluster a
-# random sample and assign every remaining point to its nearest sample-centroid
-# by cosine similarity, keeping memory bounded. Configurable via env var to
-# allow ad-hoc scaling without code changes (mirrors the legacy script).
-_CLUSTER_SAMPLE_MAX = int(os.environ.get("SPK_CLUSTER_SAMPLE_MAX", "12000"))
+# Frozen calibration constants (metadata/labels/speaker_calibration.json) --
+# same versioned-constants discipline as pause_calibration.json
+# (docs/PAUSE_TOKEN_PUNCTUATION_PLAN.md): do not hand-edit the JSON without a
+# new owner decision backed by a trial-set re-run.
+SPEAKER_CALIBRATION_PATH = ROOT / "metadata" / "labels" / "speaker_calibration.json"
+
+
+def _load_speaker_calibration(path: Path = SPEAKER_CALIBRATION_PATH) -> dict:
+    if not path.exists():
+        raise FileNotFoundError(
+            f"speaker_calibration.json not found at {path} -- T39 Phase 2's frozen "
+            f"stage_merge_cosine/centroid_audit_cosine constants are required, see "
+            f"docs/SPEAKER_RECLUSTER_PLAN.md §3"
+        )
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+_SPK_CALIBRATION = _load_speaker_calibration()
+STAGE_MERGE_COSINE: float = _SPK_CALIBRATION["stage_merge_cosine"]
+CENTROID_AUDIT_COSINE: float = _SPK_CALIBRATION["centroid_audit_cosine"]
+SPEAKER_CALIBRATION_VERSION: int = _SPK_CALIBRATION["version"]
+# AgglomerativeClustering wants a distance, not a similarity.
+STAGE_DISTANCE_THRESHOLD: float = round(1.0 - STAGE_MERGE_COSINE, 10)  # 0.45
+
+# Stage 0 centroid-quality pre-filter (plan doc §5 Stage 0): a segment failing
+# pregate (SNR/DNSMOS) or sitting at the short end of the 3-20s duration range
+# doesn't get to pollute the pooled centroid its group is measured against --
+# it is still assigned to that group's cluster afterward, same as every other
+# member. This cutoff is a plain judgment call (closer to the 3s floor than
+# the 20s ceiling), not a calibrated constant -- unlike STAGE_MERGE_COSINE it
+# carries no trial-set backing and can be adjusted freely without a re-run.
+CENTROID_QUALITY_MIN_DURATION_SEC = 5.0
 
 CLUSTER_DISCOVER_SQL = """
     SELECT DISTINCT source
@@ -631,18 +678,32 @@ def discover_cluster(conn) -> list[str]:
     return [row[0] for row in conn.execute(CLUSTER_DISCOVER_SQL).fetchall()]
 
 
+CLUSTER_LOAD_SQL = """
+    SELECT se.id, s.recording_key, se.embedding, se.embedding_ref,
+           st.speaker_tag, p.pass AS pregate_pass, s.duration_sec
+    FROM speaker_embeddings se
+    JOIN segments s ON s.id = se.id
+    LEFT JOIN segment_turns st ON st.id = se.id
+    LEFT JOIN pregate p ON p.id = se.id
+    WHERE se.source = ANY(?)
+      AND (se.embedding IS NOT NULL OR se.embedding_ref IS NOT NULL)
+      AND s.recording_key IS NOT NULL
+    ORDER BY s.recording_key, se.id
+"""
+
+
 def _centroid_cosines(emb_norm: np.ndarray, labels: np.ndarray) -> np.ndarray:
     """Per-point cosine similarity to its own cluster's renormalized-mean centroid.
 
-    Runs as one uniform post-clustering step for BOTH cluster_embeddings() paths
-    (T9, 2026-07-25): the small-N exact agglomerative path has no built-in
-    centroids at all, and the large-N sample-then-assign path's internal
-    `block @ centroids.T` dot product is against the *sample* clusters' centroids
-    computed mid-algorithm, before every point was assigned -- recomputing here
-    over FINAL cluster membership keeps "cosine to cluster centroid" identically
-    defined between both paths instead of two divergent formulas. O(N) after an
-    O(K) centroid pass (K = number of clusters), cheap relative to clustering
-    itself. `emb_norm` must already be L2-normalized (cosine == dot product).
+    Used as the FINAL step of the Stage 1/Stage 2 pipeline (T39 Phase 2):
+    called once, over every in-scope segment's embedding and its final global
+    cluster label, so "cosine to cluster centroid" means the segment's cosine
+    to its own FINAL speaker's centroid -- unchanged from its original T9
+    definition, just now fed final (post Stage-2) labels instead of a single
+    flat clustering pass's labels. O(N) after an O(K) centroid pass (K = number
+    of clusters), cheap relative to clustering itself. `emb_norm` must already
+    be L2-normalized (cosine == dot product). Audit-only field -- see
+    filter.py, which never gates on it (T9's gating attempt was reverted).
     """
     from sklearn.preprocessing import normalize
 
@@ -655,71 +716,323 @@ def _centroid_cosines(emb_norm: np.ndarray, labels: np.ndarray) -> np.ndarray:
     return cosines
 
 
-def cluster_embeddings(
-    embeddings: np.ndarray,
-    source_prefix: str,
-    threshold: float = 0.25,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Cluster by cosine distance.
+def stage1_within_recording(
+    emb_norm: np.ndarray,
+    recording_keys: list[str],
+    speaker_tags: list[str | None],
+    threshold: float = STAGE_DISTANCE_THRESHOLD,
+) -> tuple[np.ndarray, list[str]]:
+    """Stage 1 (plan doc §5): assign each segment to a recording-scoped group.
 
-    Exact agglomerative clustering for small N (<= _CLUSTER_SAMPLE_MAX);
-    scalable sample-then-assign for large N (keeps memory bounded).
-    Returns (labels, centroid_cosine): labels is an integer array of shape
-    (N,); centroid_cosine (T9, 2026-07-25) is a float array of shape (N,), each
-    point's cosine similarity to its own cluster's centroid -- see
-    _centroid_cosines(). A 1-point "cluster" (n<2) gets cosine 1.0 (trivially
-    itself; avoids spuriously excluding degenerate tiny sources downstream via
-    filter.decide's speaker_purity gate).
+    1a -- segments carrying a real `segment_turns.speaker_tag` within a
+    recording group by that tag directly (free, exact ground truth).
+    1b -- segments in the same recording with no tag get exact
+    AgglomerativeClustering(distance_threshold, metric='cosine',
+    linkage='average') among themselves only. Every segment in a recording
+    shares one mic/room/channel, so this local pass is both cheap (median
+    ~112 segments/recording corpus-wide) and reliable. A recording can use
+    both paths at once (partial tag coverage) -- the untagged remainder
+    always falls through to 1b; this is the plan doc §4.3 "known gap" case.
 
-    Ported verbatim from scripts/08_speaker_id.py:cluster_embeddings() to
-    guarantee golden parity: same embeddings + same algorithm + same threshold
-    -> same co-clustering groups (though not necessarily the same integer IDs).
+    Parameters
+    ----------
+    emb_norm: (N, D) L2-normalized embeddings.
+    recording_keys: length-N list, one recording_key per segment.
+    speaker_tags: length-N list, `segment_turns.speaker_tag` or None.
+
+    Returns
+    -------
+    (group_id, group_recording_key): group_id is an int array of shape (N,),
+    globally unique across every recording in scope. group_recording_key[g]
+    is the recording_key every member of group g belongs to -- Stage 2's
+    cannot-link constraint keys off this.
     """
     from sklearn.cluster import AgglomerativeClustering
+
+    n = len(emb_norm)
+    group_id = np.empty(n, dtype=np.int64)
+    group_recording_key: list[str] = []
+    next_group = 0
+
+    rec_to_idx: dict[str, list[int]] = {}
+    for i, rk in enumerate(recording_keys):
+        rec_to_idx.setdefault(rk, []).append(i)
+
+    for rk, idx_list in rec_to_idx.items():
+        idxs = np.asarray(idx_list)
+        tags = [speaker_tags[i] for i in idx_list]
+        tagged_mask = np.array([t is not None for t in tags])
+
+        if tagged_mask.any():
+            tag_to_group: dict[str, int] = {}
+            for local_i in np.nonzero(tagged_mask)[0]:
+                tag = tags[local_i]
+                if tag not in tag_to_group:
+                    tag_to_group[tag] = next_group
+                    group_recording_key.append(rk)
+                    next_group += 1
+                group_id[idxs[local_i]] = tag_to_group[tag]
+
+        untagged_idx = idxs[~tagged_mask]
+        if len(untagged_idx) == 0:
+            continue
+        if len(untagged_idx) == 1:
+            local_labels = np.zeros(1, dtype=int)
+        else:
+            local_labels = AgglomerativeClustering(
+                n_clusters=None,
+                distance_threshold=threshold,
+                metric="cosine",
+                linkage="average",
+            ).fit_predict(emb_norm[untagged_idx])
+        for c in np.unique(local_labels):
+            group_recording_key.append(rk)
+            group_id[untagged_idx[local_labels == c]] = next_group
+            next_group += 1
+
+    return group_id, group_recording_key
+
+
+def pooled_centroids(
+    emb_norm: np.ndarray,
+    group_id: np.ndarray,
+    quality_ok: np.ndarray,
+) -> np.ndarray:
+    """Stage 0 + pooling (plan doc §5 Stage 0 / Stage 1 output): one
+    L2-normalized pooled-mean embedding per Stage-1 group.
+
+    Segments where `quality_ok` is False (fails pregate, or sits at the short
+    end of the duration range -- see CENTROID_QUALITY_MIN_DURATION_SEC) are
+    excluded from the mean so they don't pollute the centroid their group is
+    measured against; they are still members of the group and still get
+    assigned a final speaker_id downstream, same as everyone else. A group
+    with zero quality_ok members (all of them low-quality) falls back to
+    using every member -- a centroid must never be undefined.
+
+    Vectorized via np.add.at/np.bincount rather than a per-group Python loop:
+    at corpus scale (~44k groups, ~1.2M segments) a naive per-group boolean
+    mask over the full array would be O(N*G), far too slow.
+    """
+    n_groups = int(group_id.max()) + 1 if len(group_id) else 0
+    dim = emb_norm.shape[1]
+
+    def _sum_and_count(mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        sel = np.nonzero(mask)[0]
+        sums = np.zeros((n_groups, dim), dtype=np.float64)
+        np.add.at(sums, group_id[sel], emb_norm[sel])
+        counts = np.bincount(group_id[sel], minlength=n_groups)
+        return sums, counts
+
+    q_sums, q_counts = _sum_and_count(quality_ok)
+    all_sums, all_counts = _sum_and_count(np.ones(len(group_id), dtype=bool))
+
+    use_quality = q_counts > 0
+    sums = np.where(use_quality[:, None], q_sums, all_sums)
+    counts = np.maximum(np.where(use_quality, q_counts, all_counts), 1)
+    means = sums / counts[:, None]
+
+    from sklearn.preprocessing import normalize
+    return normalize(means)
+
+
+def _enforce_cannot_link(
+    labels: np.ndarray,
+    group_recording_key: list,
+) -> np.ndarray:
+    """Deterministic post-process safety net for the Stage 2 cannot-link
+    constraint.
+
+    Setting same-recording pairwise distances to 2.0 blocks a DIRECT merge of
+    those two leaves, but average linkage recomputes a cluster-to-cluster
+    distance as the mean over every underlying point pair -- once a cluster
+    accumulates enough OTHER low-distance members, that single 2.0 entry gets
+    diluted below distance_threshold and the merge goes through anyway.
+    Measured on the real rthk pilot corpus (2026-07-25): 65/596 recordings
+    with >=2 real speaker_tags ended up with two distinct tags collapsed into
+    one final speaker_id -- i.e. the raw pairwise block is necessary but not
+    sufficient. This pass makes the constraint exact: for any final cluster
+    containing 2+ entries whose recording_key sets overlap, the first such
+    entry (by index -- deterministic, reproducible across runs) keeps the
+    cluster's label; every other conflicting entry is split off into its own
+    fresh singleton label.
+
+    `group_recording_key` entries are either a plain str (the common case: a
+    raw Stage-1 group belongs to exactly one recording) or a
+    set/frozenset[str] -- the STAGE2_MAX_GROUPS_EXACT fallback's cross-source
+    pass calls this on entries that are themselves per-source CLUSTERS, each
+    carrying every recording_key its member groups came from. Set-overlap
+    (not equality) is what makes the constraint transitive through that
+    rollup: two per-source clusters must never merge if ANY recording
+    contributed a group to both -- checking only "is this the same single
+    key" would silently let that violation back in (a per-source cluster's
+    representative key is just one of potentially many it carries).
+    """
+    labels = np.asarray(labels, dtype=np.int64).copy()
+    keysets = [k if isinstance(k, (set, frozenset)) else {k} for k in group_recording_key]
+    next_label = int(labels.max()) + 1 if len(labels) else 0
+    seen: dict[int, list[set]] = {}
+    for g in range(len(labels)):
+        c = int(labels[g])
+        r = keysets[g]
+        bucket = seen.setdefault(c, [])
+        if any(r & prev for prev in bucket):
+            labels[g] = next_label
+            seen[next_label] = [r]
+            next_label += 1
+        else:
+            bucket.append(r)
+    return labels
+
+
+# Plan doc §5 Stage 2 memory guard. Measured 2026-07-25: the naive single-pass
+# global Stage 2 (one O(G^2) float64 precomputed distance matrix) OOM-killed
+# the process on the real corpus-wide run at G=117,902 groups (anon-rss
+# ~252GB on a 251GB host, confirmed via dmesg) -- 2.7x the plan doc's ~44k
+# estimate. This is a real, measured limit, not theoretical. Past this cap,
+# stage2_global_link falls back to the plan doc's own prescribed scheme:
+# exact linking within each source first (far smaller per-source group
+# counts), then a second exact pass linking the resulting per-source cluster
+# centroids across sources (a much smaller N -- one row per final per-source
+# speaker, not per recording-speaker group).
+STAGE2_MAX_GROUPS_EXACT = 90_000
+
+
+def _exact_cannot_link_cluster(
+    pooled: np.ndarray,
+    group_recording_key: list,
+    threshold: float,
+) -> np.ndarray:
+    """The actual O(G^2) precomputed-distance agglomerative pass + the
+    deterministic _enforce_cannot_link() post-process -- factored out of
+    stage2_global_link so it can be called directly for a scope under
+    STAGE2_MAX_GROUPS_EXACT, or twice (once per source, once across the
+    resulting per-source cluster centroids) when the scope is too large for
+    one O(G^2) matrix. Cannot-link constraint: two entries sharing a
+    recording_key are, by diarization's own evidence, different people and
+    must never merge. Setting their pairwise distance to 2.0 before clustering
+    (metric='precomputed') blocks a direct merge but is NOT sufficient under
+    average linkage once dilution from other cluster members kicks in -- see
+    _enforce_cannot_link's docstring for the measured real-data proof; that
+    function's post-process pass is what makes the constraint exact regardless
+    of what the raw pre-masking below did or didn't catch.
+
+    `group_recording_key` entries are either a plain str (every direct call
+    site: a raw Stage-1 group belongs to exactly one recording -- pre-masking
+    below is a fast vectorized equality check) or a set/frozenset[str] (the
+    STAGE2_MAX_GROUPS_EXACT fallback's cross-source pass, where each entry is
+    itself a per-source CLUSTER carrying every recording_key its members came
+    from -- pre-masking is skipped for this case, since the O(G^2) vectorized
+    equality trick doesn't generalize to set-overlap cheaply; correctness
+    still holds because _enforce_cannot_link's post-process below is exact
+    regardless of whether pre-masking ran).
+
+    Raises MemoryError with a clear message if `pooled` itself still exceeds
+    the safe cap -- fail loudly and immediately, not via the OS OOM killer
+    taking down the whole process (and, in a shared-connection `run-many`
+    context, everything else sharing it) minutes into a run.
+    """
+    n_groups = len(pooled)
+    if n_groups > STAGE2_MAX_GROUPS_EXACT:
+        raise MemoryError(
+            f"_exact_cannot_link_cluster: {n_groups} groups exceeds "
+            f"STAGE2_MAX_GROUPS_EXACT={STAGE2_MAX_GROUPS_EXACT} -- the O(G^2) "
+            f"distance matrix would risk another OOM kill (measured: 117,902 "
+            f"groups OOM-killed a 251GB host, 2026-07-25). Caller must "
+            f"partition further before calling this."
+        )
+    if n_groups < 2:
+        return np.zeros(n_groups, dtype=int)
+
+    from sklearn.cluster import AgglomerativeClustering
+
+    dist = 1.0 - (pooled @ pooled.T)
+    np.clip(dist, 0.0, 2.0, out=dist)
+    if group_recording_key and isinstance(group_recording_key[0], str):
+        rk = np.asarray(group_recording_key)
+        same_recording = rk[:, None] == rk[None, :]
+        np.fill_diagonal(same_recording, False)
+        dist[same_recording] = 2.0
+    np.fill_diagonal(dist, 0.0)
+
+    labels = AgglomerativeClustering(
+        n_clusters=None,
+        distance_threshold=threshold,
+        metric="precomputed",
+        linkage="average",
+    ).fit_predict(dist)
+    return _enforce_cannot_link(labels, group_recording_key)
+
+
+def stage2_global_link(
+    pooled: np.ndarray,
+    group_recording_key: list[str],
+    threshold: float = STAGE_DISTANCE_THRESHOLD,
+) -> np.ndarray:
+    """Stage 2 (plan doc §5): exact agglomerative linking of every Stage-1
+    group's pooled centroid, across every source in scope (no per-source
+    boundary -- the same presenter appearing on two sources must land in one
+    final speaker_id).
+
+    No sampling: `pooled` already IS the compact, exact representation (one
+    row per recording-speaker group, not per segment) -- this is the whole
+    point of Stage 1, and is what makes an O(G^2) exact pass affordable where
+    an O(N^2) pass over raw segments would not be, UNDER STAGE2_MAX_GROUPS_EXACT.
+    Past that cap, falls back to per-source exact linking (source parsed from
+    each group_recording_key's `source/stem` prefix) followed by a second
+    exact pass linking the resulting per-source cluster centroids across
+    sources -- see STAGE2_MAX_GROUPS_EXACT's docstring for why this fallback
+    exists (a real measured OOM, not a hypothetical). The cross-source pass
+    passes each per-source cluster's FULL recording_key set (every recording
+    any of its member groups came from), not a placeholder -- two per-source
+    clusters correctly kept apart by cannot-link in the first pass must never
+    be allowed to quietly re-merge here just because their pooled centroids
+    happen to coincide; _enforce_cannot_link's set-overlap check (not simple
+    equality) is what keeps that constraint transitive through the rollup.
+    """
+    n_groups = len(pooled)
+    if n_groups < 2:
+        return np.zeros(n_groups, dtype=int)
+
+    if n_groups <= STAGE2_MAX_GROUPS_EXACT:
+        return _exact_cannot_link_cluster(pooled, group_recording_key, threshold)
+
+    log.info(
+        f"speaker.cluster: Stage 2 -- {n_groups} groups exceeds "
+        f"STAGE2_MAX_GROUPS_EXACT={STAGE2_MAX_GROUPS_EXACT}, falling back to "
+        f"per-source linking + a cross-source pass over per-source cluster "
+        f"centroids (plan doc §5 Stage 2 fallback)"
+    )
     from sklearn.preprocessing import normalize
 
-    emb_norm = normalize(embeddings)
-    n = len(emb_norm)
-    if n < 2:
-        return np.zeros(n, dtype=int), np.ones(n, dtype=np.float64)
+    sources = np.array([rk.split("/", 1)[0] for rk in group_recording_key])
+    provisional = np.empty(n_groups, dtype=np.int64)
+    cluster_centroids: list[np.ndarray] = []
+    cluster_keysets: list[frozenset] = []
 
-    def _agglom(x: np.ndarray) -> np.ndarray:
-        return AgglomerativeClustering(
-            n_clusters=None,
-            distance_threshold=threshold,
-            metric="cosine",
-            linkage="average",
-        ).fit_predict(x)
+    next_id = 0
+    for source in np.unique(sources):
+        idx = np.nonzero(sources == source)[0]
+        sub_pooled = pooled[idx]
+        sub_rk = [group_recording_key[i] for i in idx]
+        log.info(f"speaker.cluster: Stage 2 per-source pass -- {source}: {len(idx)} groups")
+        local_labels = _exact_cannot_link_cluster(sub_pooled, sub_rk, threshold)
+        n_local = int(local_labels.max()) + 1 if len(local_labels) else 0
+        for local_c in range(n_local):
+            member = idx[local_labels == local_c]
+            provisional[member] = next_id
+            next_id += 1
+            cluster_centroids.append(
+                normalize(sub_pooled[local_labels == local_c].mean(axis=0, keepdims=True))[0]
+            )
+            cluster_keysets.append(frozenset(group_recording_key[i] for i in member))
 
-    if n <= _CLUSTER_SAMPLE_MAX:
-        labels = _agglom(emb_norm)
-        return labels, _centroid_cosines(emb_norm, labels)
-
-    # --- Large source: sample -> cluster -> assign-to-nearest-centroid ------
     log.info(
-        f"  {source_prefix}: {n} embeddings > {_CLUSTER_SAMPLE_MAX}; "
-        f"using scalable sample-and-assign clustering"
+        f"speaker.cluster: Stage 2 cross-source pass -- linking {len(cluster_centroids)} "
+        f"per-source cluster centroids"
     )
-    rng = np.random.default_rng(0)
-    sample_idx = rng.choice(n, _CLUSTER_SAMPLE_MAX, replace=False)
-    sample = emb_norm[sample_idx]
-    sample_labels = _agglom(sample)
-
-    uniq = np.unique(sample_labels)
-    # centroid = renormalized mean of each sample cluster
-    centroids = np.stack([
-        normalize(sample[sample_labels == c].mean(axis=0, keepdims=True))[0]
-        for c in uniq
-    ])
-    # cosine similarity = dot product (both sides are already L2-normalized)
-    # assign each point to argmax centroid
-    labels = np.empty(n, dtype=int)
-    BATCH = 8192
-    for start in range(0, n, BATCH):
-        block = emb_norm[start : start + BATCH]
-        best = (block @ centroids.T).argmax(axis=1)
-        labels[start : start + len(block)] = best  # contiguous 0..len(uniq)-1
-    return labels, _centroid_cosines(emb_norm, labels)
+    stacked = np.stack(cluster_centroids)
+    cross_labels = _exact_cannot_link_cluster(stacked, cluster_keysets, threshold)
+    return cross_labels[provisional]
 
 
 def _load_npy(args: tuple[str, str]) -> tuple[str, str, np.ndarray | None]:
@@ -740,20 +1053,29 @@ def _load_npy(args: tuple[str, str]) -> tuple[str, str, np.ndarray | None]:
 async def run_speaker_cluster(
     *,
     conn=None,
-    threshold: float = 0.25,
+    threshold: float = STAGE_DISTANCE_THRESHOLD,
     sources: list[str] | None = None,
     limit: int | None = None,
 ) -> dict:
-    """Supervisor coroutine for the speaker.cluster DAG node.
+    """Supervisor coroutine for the speaker.cluster DAG node (T39 Phase 2
+    two-stage rewrite -- docs/SPEAKER_RECLUSTER_PLAN.md).
 
-    Iterates each source in speaker_embeddings, loads all embeddings for that
-    source with a thread pool (I/O-bound), runs cluster_embeddings(), then
-    upserts full rows into speakers.
+    Loads every in-scope segment's embedding, recording_key, legacy
+    speaker_tag (if any) and Stage-0 quality signals in one query, then runs
+    the whole scope through Stage 1 (within-recording grouping) -> pooling
+    -> Stage 2 (global cross-source linking, cannot-link on recording_key) ->
+    centroid_cosine, and upserts full rows into `speakers`.
 
     Unlike every other P3 node this is NOT an anti-join discovery node:
-    clustering requires ALL embeddings for a source loaded together, and the
-    whole source is always reclustered on every invocation (mirrors legacy
-    script behaviour; upsert_rows handles idempotency via INSERT OR REPLACE).
+    clustering requires every embedding in scope loaded together, and the
+    whole scope is always reclustered on every invocation (mirrors the
+    legacy script's behaviour, and the pre-Phase-2 per-source design;
+    upsert_rows handles idempotency via INSERT OR REPLACE). Phase 2 changes
+    what "the whole scope" means: previously one independent flat clustering
+    pass per source, now one global Stage 2 link across every source in
+    scope -- passing `sources` still restricts which segments are loaded and
+    clustered (e.g. the rthk-only pilot), it just no longer creates a
+    per-source clustering boundary.
 
     Parameters
     ----------
@@ -763,170 +1085,198 @@ async def run_speaker_cluster(
         run_filter_acoustic docstring for the rationale). Defaults to a fresh
         self-managed connect() for standalone `pipe run speaker.cluster` usage.
     threshold:
-        Agglomerative clustering cosine-distance threshold (default 0.25,
-        matches the legacy script default).
+        Agglomerative clustering cosine-distance threshold, used identically
+        by both Stage 1b and Stage 2. Defaults to the frozen
+        STAGE_DISTANCE_THRESHOLD (metadata/labels/speaker_calibration.json) --
+        override only for tests against synthetic, non-calibrated vectors.
     sources:
-        Optional allow-list of source names. Useful for partial/test runs.
+        Optional allow-list of source names -- scopes which segments load
+        into the whole Stage 1+2 pipeline (e.g. the rthk-only pilot).
     limit:
-        If given, cap the number of segments loaded per source (testing only).
+        If given, cap the number of segments loaded in total (testing only).
     """
     from pipeline.catalog.catalog import connect, upsert_rows
     from pipeline.orchestrator.journal import new_run_id, record_batch
 
     conn = conn or connect()
+    # Safety net: RECORDING_KEY_BACKFILL_SQL/RAW_ID_BACKFILL_SQL are cheap,
+    # idempotent SQL UPDATEs (WHERE ... IS NULL is itself the anti-join) --
+    # re-run here so segments cut after the T39 Phase 1 corpus-wide backfill
+    # (segment.vad_cut does not yet write recording_key directly, see plan
+    # doc §4.3) never silently drop out of Stage 1's recording_key grouping.
+    conn.execute(RECORDING_KEY_BACKFILL_SQL)
+    conn.execute(RAW_ID_BACKFILL_SQL)
+
     all_sources = discover_cluster(conn)
     if sources:
         all_sources = [s for s in all_sources if s in sources]
-    log.info(f"speaker.cluster: {len(all_sources)} source(s) to cluster: {all_sources}")
+    log.info(f"speaker.cluster: {len(all_sources)} source(s) in scope: {all_sources}")
     if not all_sources:
-        return {"sources_processed": 0, "total_segments": 0, "total_speakers": 0}
+        return {"sources_processed": 0, "total_segments": 0, "total_speakers": 0, "run_id": None}
 
     run_id = new_run_id("speaker.cluster")
     t0 = time.time()
-
-    total_segments = 0
-    total_speakers = 0
     io_workers = min(32, (os.cpu_count() or 4) * 4)
 
-    for source in all_sources:
-        # Load (id, embedding, embedding_ref) rows for this source, skipping
-        # read_failed placeholders (both embedding and embedding_ref NULL).
-        # Phase 3 (2026-07-12, docs/archive/IO_OPTIMIZATION_PLAN.md): prefer the
-        # in-table `embedding` column -- a single columnar SQL scan instead of
-        # opening one .npy sidecar file per segment, which was speaker.cluster's
-        # dominant cost (ext4 dentry-cache thrashing, not clustering compute).
-        # Rows with embedding IS NULL (not yet backfilled, or legacy-reused
-        # sidecar hits that speaker.embed never re-reads at discovery time)
-        # fall back to the old per-file _load_npy() path.
-        log.info(f"{source}: querying speaker_embeddings ...")
-        t_query0 = time.time()
-        source_rows = conn.execute(
-            """
-            SELECT id, embedding, embedding_ref
-            FROM speaker_embeddings
-            WHERE source = ? AND (embedding IS NOT NULL OR embedding_ref IS NOT NULL)
-            ORDER BY id
-            """,
-            [source],
-        ).fetchall()
-        log.info(f"{source}: query returned {len(source_rows)} rows in {time.time() - t_query0:.1f}s")
+    # -----------------------------------------------------------------------
+    # Load every in-scope segment's embedding + recording_key + speaker_tag +
+    # Stage-0 quality signals in one query (Phase 3 I/O-optimization
+    # precedent, docs/archive/IO_OPTIMIZATION_PLAN.md: prefer the in-table
+    # `embedding` column over one .npy sidecar open per segment).
+    # -----------------------------------------------------------------------
+    log.info("speaker.cluster: querying scope ...")
+    t_query0 = time.time()
+    rows = conn.execute(CLUSTER_LOAD_SQL, [all_sources]).fetchall()
+    log.info(f"speaker.cluster: query returned {len(rows)} rows in {time.time() - t_query0:.1f}s")
+    if limit:
+        rows = rows[:limit]
+    if not rows:
+        log.info("speaker.cluster: 0 segments in scope, nothing to do")
+        return {"sources_processed": len(all_sources), "total_segments": 0, "total_speakers": 0, "run_id": run_id}
 
-        if limit:
-            source_rows = source_rows[:limit]
+    meta_by_id: dict[str, tuple] = {
+        seg_id: (recording_key, speaker_tag, pregate_pass, duration_sec)
+        for seg_id, recording_key, _emb, _ref, speaker_tag, pregate_pass, duration_sec in rows
+    }
+    in_table = [(seg_id, ref, np.array(emb, dtype=np.float32))
+                for seg_id, _rk, emb, ref, *_ in rows if emb is not None]
+    needs_npy = [(seg_id, ref) for seg_id, _rk, emb, ref, *_ in rows
+                 if emb is None and ref is not None]
 
-        if not source_rows:
-            log.info(f"{source}: 0 embeddings, skipping")
-            continue
+    # Progress logging (2026-07-15 precedent): the .npy fallback path opens
+    # one file per row -- ext4 dentry-cache thrashing can make it 40-50x
+    # slower than the in-table columnar path with no visible symptom other
+    # than the process just taking a long time. Log every 5000 completions
+    # (via as_completed, not pool.map, which blocks silently until the whole
+    # batch is done) so a slow run is diagnosable from the log alone.
+    loaded_npy: list[tuple[str, str, np.ndarray | None]] = []
+    if needs_npy:
+        log.info(f"speaker.cluster: {len(needs_npy)} rows need .npy sidecar fallback "
+                  f"({io_workers} I/O threads) ...")
+        t_npy0 = time.time()
+        with ThreadPoolExecutor(max_workers=io_workers) as pool:
+            futures = [pool.submit(_load_npy, item) for item in needs_npy]
+            for i, future in enumerate(as_completed(futures), start=1):
+                loaded_npy.append(future.result())
+                if i % 5000 == 0 or i == len(futures):
+                    rate = i / (time.time() - t_npy0) if time.time() > t_npy0 else 0.0
+                    log.info(f"speaker.cluster: npy fallback {i}/{len(needs_npy)} loaded ({rate:.1f}/s)")
 
-        in_table = [(seg_id, ref, np.array(emb, dtype=np.float32))
-                    for seg_id, emb, ref in source_rows if emb is not None]
-        needs_npy = [(seg_id, ref) for seg_id, emb, ref in source_rows
-                     if emb is None and ref is not None]
+    log.info(
+        f"speaker.cluster: {len(in_table)} from catalog column, "
+        f"{len(needs_npy)} fell back to .npy sidecar"
+    )
 
-        # Progress logging (2026-07-15): this fallback path opens one .npy
-        # file per row -- ext4 dentry-cache thrashing (see comment above) can
-        # make it 40-50x slower than the in-table columnar path with no
-        # visible symptom other than the process just taking a long time.
-        # Log every 5000 completions (via as_completed, not pool.map, which
-        # blocks silently until the whole batch is done) so a slow run is
-        # diagnosable from the log alone instead of needing /proc/<pid>/io
-        # inspection.
-        loaded_npy: list[tuple[str, str, np.ndarray | None]] = []
-        if needs_npy:
-            log.info(f"{source}: {len(needs_npy)} rows need .npy sidecar fallback "
-                      f"({io_workers} I/O threads) ...")
-            t_npy0 = time.time()
-            with ThreadPoolExecutor(max_workers=io_workers) as pool:
-                futures = [pool.submit(_load_npy, item) for item in needs_npy]
-                for i, future in enumerate(as_completed(futures), start=1):
-                    loaded_npy.append(future.result())
-                    if i % 5000 == 0 or i == len(futures):
-                        rate = i / (time.time() - t_npy0) if time.time() > t_npy0 else 0.0
-                        log.info(f"{source}: npy fallback {i}/{len(needs_npy)} loaded ({rate:.1f}/s)")
+    valid = in_table + [(seg_id, ref, arr) for seg_id, ref, arr in loaded_npy if arr is not None]
+    if not valid:
+        log.warning("speaker.cluster: all embeddings failed to load, nothing to do")
+        return {"sources_processed": len(all_sources), "total_segments": 0, "total_speakers": 0, "run_id": run_id}
 
-        log.info(
-            f"{source}: {len(in_table)} from catalog column, "
-            f"{len(needs_npy)} fell back to .npy sidecar"
+    seg_ids = [v[0] for v in valid]
+    refs = [v[1] for v in valid]
+    embeddings = np.stack([v[2] for v in valid])
+    recording_keys = [meta_by_id[sid][0] for sid in seg_ids]
+    speaker_tags = [meta_by_id[sid][1] for sid in seg_ids]
+    quality_ok = np.array([
+        (meta_by_id[sid][2] is not False)
+        and (meta_by_id[sid][3] is None or meta_by_id[sid][3] >= CENTROID_QUALITY_MIN_DURATION_SEC)
+        for sid in seg_ids
+    ])
+
+    from sklearn.preprocessing import normalize
+    emb_norm = normalize(embeddings)
+
+    # NOTE (2026-07-12, still applies to Stage 1+2): tried wrapping the
+    # clustering call in `loop.run_in_executor(None, ...)` to keep the event
+    # loop responsive when this coroutine shares a loop with another node
+    # under `pipe run-many`. That made things worse, not better -- moving the
+    # call off the main thread pushed sklearn's joblib backend into a
+    # single-threaded fallback, making a solo run take 20x+ longer. Reverted
+    # -- run speaker.cluster and any GPU node as separate solo `pipe run`
+    # invocations instead of pairing them under `run-many`; see
+    # pending_task.md's T15 entry for the full story.
+    log.info(f"speaker.cluster: Stage 1 -- within-recording grouping over {len(seg_ids)} segments ...")
+    t_stage1 = time.time()
+    group_id, group_recording_key = stage1_within_recording(
+        emb_norm, recording_keys, speaker_tags, threshold=threshold,
+    )
+    n_groups = len(group_recording_key)
+    log.info(
+        f"speaker.cluster: Stage 1 done -- {len(seg_ids)} segments -> "
+        f"{n_groups} recording-speaker groups ({time.time() - t_stage1:.0f}s)"
+    )
+
+    log.info("speaker.cluster: pooling Stage-0-quality-filtered group centroids ...")
+    pooled = pooled_centroids(emb_norm, group_id, quality_ok)
+
+    log.info(f"speaker.cluster: Stage 2 -- global cross-source linking over {n_groups} groups ...")
+    t_stage2 = time.time()
+    global_group_label = stage2_global_link(pooled, group_recording_key, threshold=threshold)
+    n_clusters = int(len(set(global_group_label.tolist())))
+    log.info(
+        f"speaker.cluster: Stage 2 done -- {n_groups} groups -> "
+        f"{n_clusters} global speakers ({time.time() - t_stage2:.0f}s)"
+    )
+
+    final_labels = global_group_label[group_id]
+    cosines = _centroid_cosines(emb_norm, final_labels)
+
+    log.info(f"speaker.cluster: {len(seg_ids)} segs -> {n_clusters} speakers")
+
+    # Upsert full rows into speakers (speakers table sole writer; always
+    # write every column — mirrors filter.decide being the sole writer of
+    # the filters table in the sibling node). speaker_id naming changed from
+    # per-source `{source}_{NNN}` to global `spk_{NNNNNN}` (T39 Phase 2) --
+    # Stage 2 is cross-source by design, so a source-scoped id no longer
+    # makes sense. Same "arbitrary per-run label, not stable across runs"
+    # caveat as before (see module docstring note (d)) -- every full
+    # recompute reassigns labels from scratch.
+    speaker_rows = [
+        {
+            "id": seg_id,
+            "speaker_id": f"spk_{int(cluster_id):06d}",
+            "cluster_id": int(cluster_id),
+            "embedding_ref": ref,
+            "gender": "unknown",
+            "centroid_cosine": float(cosine),
+            "provenance": "speaker_cluster",
+        }
+        for seg_id, ref, cluster_id, cosine in zip(seg_ids, refs, final_labels, cosines)
+    ]
+    # Write in chunks, not one upsert_rows()+record_batch() call for the
+    # whole scope (2026-07-15 precedent): record_batch() writes ONE
+    # task_runs row per item_id (pipeline/orchestrator/journal.py), so a
+    # 500k+-segment write with zero progress visibility looked
+    # indistinguishable from a hang. Same "don't do the whole backlog as one
+    # giant write" lesson as filter.decide's OOM fix (DECISIONS.md
+    # 2026-07-14) -- chunking gives periodic log lines instead of a silent
+    # multi-hour black box.
+    CLUSTER_WRITE_BATCH = 20_000
+    for i in range(0, len(speaker_rows), CLUSTER_WRITE_BATCH):
+        batch = speaker_rows[i:i + CLUSTER_WRITE_BATCH]
+        upsert_rows(conn, "speakers", batch, ["id"])
+        record_batch(
+            conn, run_id, "speaker.cluster",
+            [r["id"] for r in batch], "ok",
+            metrics={"n_clusters": n_clusters, "n_segments": len(batch)},
         )
+        written = i + len(batch)
+        log.info(f"speaker.cluster: wrote {written}/{len(speaker_rows)} speaker rows")
 
-        # Filter out load failures
-        valid = in_table + [(seg_id, ref, arr) for seg_id, ref, arr in loaded_npy if arr is not None]
-        if not valid:
-            log.warning(f"{source}: all {len(source_rows)} embeddings failed to load, skipping")
-            continue
-
-        seg_ids = [v[0] for v in valid]
-        refs = [v[1] for v in valid]
-        embeddings = np.stack([v[2] for v in valid])
-
-        # NOTE (2026-07-12): tried wrapping this call in
-        # `loop.run_in_executor(None, cluster_embeddings, ...)` to keep the
-        # event loop responsive when this coroutine shares a loop with
-        # another node under `pipe run-many` (speaker.cluster's synchronous
-        # clustering on a large source was observed starving asr.transcribe's
-        # worker-spawn sequence for 30+ minutes). That made things worse, not
-        # better: moving the call off the main thread pushed sklearn's joblib
-        # backend into a single-threaded fallback (joblib's default backends
-        # generally require the main thread to fork/spawn worker processes),
-        # making a solo run take 20x+ longer (5+ min vs ~13s for the same
-        # source). Reverted -- run speaker.cluster and asr.transcribe as
-        # separate solo `pipe run` invocations instead of pairing them under
-        # `run-many`; see pending_task.md's T15 entry for the full story.
-        labels, cosines = cluster_embeddings(embeddings, source, threshold)
-        n_clusters = int(len(set(labels.tolist())))
-
-        log.info(f"{source}: {len(seg_ids)} segs -> {n_clusters} speakers")
-
-        # Upsert full rows into speakers (speakers table sole writer; always
-        # write every column — mirrors filter.decide being the sole writer of
-        # the filters table in the sibling node)
-        speaker_rows = [
-            {
-                "id": seg_id,
-                "speaker_id": f"{source}_{int(cluster_id):03d}",
-                "cluster_id": int(cluster_id),
-                "embedding_ref": ref,
-                "gender": "unknown",
-                "centroid_cosine": float(cosine),  # T9, 2026-07-25
-                "provenance": "speaker_cluster",
-            }
-            for seg_id, ref, cluster_id, cosine in zip(seg_ids, refs, labels, cosines)
-        ]
-        # Write in chunks, not one upsert_rows()+record_batch() call for the
-        # whole source (2026-07-15): record_batch() writes ONE task_runs row
-        # per item_id (pipeline/orchestrator/journal.py), so a 500k+-segment
-        # source turned into a single ~1M-combined-row write (speakers +
-        # task_runs) with zero progress visibility until it finished --
-        # measured taking ~78 minutes for podcast's 538,310 segments with no
-        # log output the whole time, which looked indistinguishable from a
-        # hang. Same "don't do the whole backlog as one giant write" lesson
-        # as filter.decide's OOM fix (DECISIONS.md 2026-07-14) -- chunking
-        # gives periodic log lines instead of a silent multi-hour black box.
-        CLUSTER_WRITE_BATCH = 20_000
-        for i in range(0, len(speaker_rows), CLUSTER_WRITE_BATCH):
-            batch = speaker_rows[i:i + CLUSTER_WRITE_BATCH]
-            upsert_rows(conn, "speakers", batch, ["id"])
-            record_batch(
-                conn, run_id, "speaker.cluster",
-                [r["id"] for r in batch], "ok",
-                metrics={"n_clusters": n_clusters, "n_segments": len(batch)},
-            )
-            written = i + len(batch)
-            log.info(f"{source}: wrote {written}/{len(speaker_rows)} speaker rows")
-
-        total_segments += len(speaker_rows)
-        total_speakers += n_clusters
+    total_segments = len(speaker_rows)
+    total_speakers = n_clusters
 
     elapsed = time.time() - t0
     log.info(
         f"speaker.cluster DONE: {len(all_sources)} source(s), "
-        f"{total_segments} segments -> {total_speakers} estimated speakers, "
+        f"{total_segments} segments -> {total_speakers} speakers ({n_groups} groups), "
         f"{elapsed:.0f}s, run_id={run_id}"
     )
     return {
         "sources_processed": len(all_sources),
         "total_segments": total_segments,
         "total_speakers": total_speakers,
+        "total_groups": n_groups,
         "run_id": run_id,
     }
 

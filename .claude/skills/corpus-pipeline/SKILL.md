@@ -33,7 +33,7 @@ Per-node detail beyond the one-liners here is in each node file's module docstri
 | `align.chars` | `asr_agreement` + `segments` | `alignments` | Qwen3-ForcedAligner-0.6B-hf per-character timestamps, gold+auto_gold scope only |
 | `pause.plan` | `alignments` | `pause_plan` | classifies mid-sentence punctuation gaps (no_pause/short/long) via frozen `metadata/labels/pause_calibration.json` cutoffs — feeds manifest's `text_pause`/`punct_audit`; see `docs/PAUSE_TOKEN_PUNCTUATION_PLAN.md` |
 | `speaker.embed` | `segments` | `speaker_embeddings` | ECAPA-TDNN d-vector, sidecar-`.npy`-reuse-first |
-| `speaker.cluster` | `speaker_embeddings` | `speakers` | cross-file agglomerative clustering, whole-source recompute |
+| `speaker.cluster` | `speaker_embeddings`+`segment_turns`+`pregate` | `speakers` | T39 Phase 2: two-stage clustering (within-recording group → global cross-source link, cannot-link on `recording_key`), whole-scope recompute; see `docs/SPEAKER_RECLUSTER_PLAN.md` |
 | `speaker.turns` | `segments` + legacy `_segments.jsonl` sidecars | `segment_turns`, `recording_turns_scan` | T39 Phase 1: backfills `segments.recording_key`/`raw_id`, imports real `SPEAKER_NN` diarization tags; see `docs/SPEAKER_RECLUSTER_PLAN.md` |
 | `tier.assign` | `asr_agreement`+`filters` | `tiers` | verification-confidence tier — see "Two tier axes" |
 | `quality_tier.assign` | `tiers`+`filters`+`labels_*` | `quality_tiers` | A/B acoustic-cleanliness tier, gold+auto_gold scope only |

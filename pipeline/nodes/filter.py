@@ -147,13 +147,16 @@ MANDARIN_AUDIO_PROB_MIN = 0.8
 NON_CANTONESE_AUDIO_PROB_MIN = 0.8
 
 # T9 (added 2026-07-25): literature-standard cosine-to-cluster-centroid floor, computed
-# from speakers.centroid_cosine (pipeline/nodes/speaker.py's cluster_embeddings()) but
-# NOT currently wired into decide_row()'s pass/fail cascade -- a pre-rollout sanity check
-# against T1's ground truth (17 not_single_speaker-flagged, 198 verified) found 0.75
-# fails to separate the two populations for this pipeline's embedding/clustering setup
-# (catch rate 4/17 = 23.5%, false-exclude rate 12/198 = 6.1% on known-good segments).
-# Kept as a named constant (not deleted) so a future recalibration against a larger T1
-# ground-truth sample has a documented starting point. See DECISIONS.md 2026-07-25.
+# from speakers.centroid_cosine (written by pipeline/nodes/speaker.py's speaker.cluster
+# node) but NOT currently wired into decide_row()'s pass/fail cascade -- a pre-rollout
+# sanity check against T1's ground truth (17 not_single_speaker-flagged, 198 verified)
+# found 0.75 fails to separate the two populations for this pipeline's embedding/
+# clustering setup (catch rate 4/17 = 23.5%, false-exclude rate 12/198 = 6.1% on
+# known-good segments). Kept as a named constant (not deleted) so a future recalibration
+# against a larger T1 ground-truth sample has a documented starting point. T39 Phase 2
+# (docs/SPEAKER_RECLUSTER_PLAN.md) recomputes centroid_cosine against each segment's
+# final, post-two-stage-clustering centroid -- still audit-only, no filter.py change.
+# See DECISIONS.md 2026-07-25.
 SPEAKER_CENTROID_COSINE_MIN = 0.75
 
 CANTONESE_CHARS = set("係冇佢呢嗰嚟咁嘅囉喎啩咋啦啲喺唔咗嘢搵睇啱攞唞攰𠻹諗㗎喇乜哋俾俾瞓掟喐踎揸揼黐搣𠮶叻咪咩噏嘥嚿搲氹")

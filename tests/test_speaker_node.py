@@ -7,81 +7,288 @@ import pytest
 import pipeline.nodes.speaker as speaker
 from pipeline.catalog.catalog import init_schema
 from pipeline.nodes.speaker import (
+    _centroid_cosines,
     _check_sidecar,
     _load_npy,
-    cluster_embeddings,
     discover_stale_embed,
+    pooled_centroids,
     run_speaker_cluster,
     run_speaker_embed,
+    stage1_within_recording,
+    stage2_global_link,
 )
 
 
 # ---------------------------------------------------------------------------
-# cluster_embeddings() — ported verbatim from scripts/08_speaker_id.py
+# _CLUSTER_SAMPLE_MAX / sample-then-assign path -- deleted in T39 Phase 2
 # ---------------------------------------------------------------------------
 
-def test_cluster_embeddings_single_point():
-    emb = np.array([[1.0, 0.0, 0.0]])
-    labels, cosines = cluster_embeddings(emb, "test")
-    assert list(labels) == [0]
-    assert list(cosines) == [1.0]
+def test_cluster_sample_max_is_gone():
+    """The old sample-then-assign fallback (>12,000 embeddings -> cluster a
+    2% sample, argmax-assign the rest with no distance threshold) was the
+    root cause of the measured 6.9x speaker_id over-split -- see
+    docs/SPEAKER_RECLUSTER_PLAN.md §1.4. T39 Phase 2 deletes it entirely;
+    Stage 2 clusters exact pooled group centroids instead, never raw segments."""
+    assert not hasattr(speaker, "_CLUSTER_SAMPLE_MAX")
+    assert not hasattr(speaker, "cluster_embeddings")
 
 
-def test_cluster_embeddings_two_clear_clusters():
-    # Two tight groups of vectors, far apart in cosine distance.
+# ---------------------------------------------------------------------------
+# stage1_within_recording() -- Stage 1a (tag grouping) / 1b (cosine grouping)
+# ---------------------------------------------------------------------------
+
+def _norm(vecs: np.ndarray) -> np.ndarray:
+    return vecs / np.linalg.norm(vecs, axis=1, keepdims=True)
+
+
+def test_stage1_tag_grouping_ignores_cosine_distance():
+    """1a: segments with a real speaker_tag group by tag directly, even if
+    two same-tag embeddings are cosine-far apart and would never merge under
+    ordinary clustering -- ground truth wins over the embedding."""
     rng = np.random.default_rng(0)
-    a = np.array([1.0, 0.0, 0.0]) + rng.normal(scale=0.01, size=(5, 3))
-    b = np.array([0.0, 1.0, 0.0]) + rng.normal(scale=0.01, size=(5, 3))
+    emb = _norm(np.array([
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],  # far from the first, but same tag
+        [0.0, 0.0, 1.0],
+    ]) + rng.normal(scale=0.001, size=(3, 3)))
+    recording_keys = ["rthk/rec1"] * 3
+    speaker_tags = ["SPEAKER_00", "SPEAKER_00", "SPEAKER_01"]
+    group_id, group_rk = stage1_within_recording(emb, recording_keys, speaker_tags)
+    assert group_id[0] == group_id[1]
+    assert group_id[2] != group_id[0]
+    assert group_rk == ["rthk/rec1", "rthk/rec1"]
+
+
+def test_stage1_untagged_synthetic_two_voice_recording_splits_in_two():
+    """1b: a recording with no segment_turns rows and two clearly distinct
+    voices splits into exactly 2 groups at the default threshold."""
+    rng = np.random.default_rng(0)
+    a = _norm(np.tile([1.0, 0.0, 0.0], (5, 1)) + rng.normal(scale=0.01, size=(5, 3)))
+    b = _norm(np.tile([0.0, 1.0, 0.0], (5, 1)) + rng.normal(scale=0.01, size=(5, 3)))
     emb = np.vstack([a, b])
-    labels, cosines = cluster_embeddings(emb, "test", threshold=0.25)
-    assert len(set(labels[:5])) == 1
-    assert len(set(labels[5:])) == 1
-    assert labels[0] != labels[5]
-    # Tight clusters -> every point sits close to its own centroid.
-    assert (cosines > 0.95).all()
+    recording_keys = ["podcast/recA"] * 10
+    speaker_tags = [None] * 10
+    group_id, group_rk = stage1_within_recording(emb, recording_keys, speaker_tags)
+    assert len(set(group_id[:5])) == 1
+    assert len(set(group_id[5:])) == 1
+    assert group_id[0] != group_id[5]
+    assert len(set(group_id)) == 2
+    assert all(rk == "podcast/recA" for rk in group_rk)
 
 
-def test_cluster_embeddings_outlier_has_lower_cosine():
-    """A point still within the clustering threshold of its group, but
-    noticeably off-center, must score a measurably lower cosine than its
-    tightly-packed cluster-mates -- this is the core T9 signal."""
+def test_stage1_untagged_single_voice_recording_stays_one_group():
     rng = np.random.default_rng(0)
-    tight = np.tile([1.0, 0.0, 0.0], (9, 1)) + rng.normal(scale=0.005, size=(9, 3))
-    outlier = np.array([[0.85, 0.4, 0.1]])  # same cluster (threshold=0.25), off-center
-    emb = np.vstack([tight, outlier])
-    labels, cosines = cluster_embeddings(emb, "test", threshold=0.25)
-    assert len(set(labels)) == 1  # confirm it's still one cluster
-    assert cosines[-1] < cosines[:9].min()
+    emb = _norm(np.tile([1.0, 0.0, 0.0], (4, 1)) + rng.normal(scale=0.005, size=(4, 3)))
+    recording_keys = ["rthk/rec2"] * 4
+    speaker_tags = [None] * 4
+    group_id, group_rk = stage1_within_recording(emb, recording_keys, speaker_tags)
+    assert len(set(group_id)) == 1
+    assert group_rk == ["rthk/rec2"]
 
 
-def test_cluster_embeddings_scalable_sample_and_assign_path(monkeypatch):
-    """Above _CLUSTER_SAMPLE_MAX, clustering falls back to sample-then-assign.
-    Every point still gets a label, and points identical to the sampled
-    centroid seed should be assigned to that centroid's cluster."""
-    monkeypatch.setattr(speaker, "_CLUSTER_SAMPLE_MAX", 20)
+def test_stage1_partial_tag_coverage_untagged_falls_through_to_1b():
+    """A recording where some segments carry a real tag and others don't --
+    the plan doc §4.3 'known gap' case. Tagged segments group by tag; the
+    untagged remainder still gets its own cosine-based group(s)."""
     rng = np.random.default_rng(0)
-    a = np.tile([1.0, 0.0, 0.0], (15, 1)) + rng.normal(scale=0.01, size=(15, 3))
-    b = np.tile([0.0, 1.0, 0.0], (15, 1)) + rng.normal(scale=0.01, size=(15, 3))
-    emb = np.vstack([a, b])  # 30 rows > 20 sample cap
-    labels, cosines = cluster_embeddings(emb, "test", threshold=0.25)
-    assert len(labels) == 30
-    assert len(set(labels[:15])) == 1
-    assert len(set(labels[15:])) == 1
-    assert labels[0] != labels[15]
-    assert len(cosines) == 30
-    assert ((cosines >= -1.0) & (cosines <= 1.0)).all()
-    assert (cosines > 0.9).all()  # tight synthetic clusters
+    tagged = _norm(np.tile([1.0, 0.0, 0.0], (2, 1)) + rng.normal(scale=0.005, size=(2, 3)))
+    untagged = _norm(np.tile([0.0, 1.0, 0.0], (2, 1)) + rng.normal(scale=0.005, size=(2, 3)))
+    emb = np.vstack([tagged, untagged])
+    recording_keys = ["youtube/recX"] * 4
+    speaker_tags = ["SPEAKER_00", "SPEAKER_00", None, None]
+    group_id, group_rk = stage1_within_recording(emb, recording_keys, speaker_tags)
+    assert group_id[0] == group_id[1]
+    assert group_id[2] == group_id[3]
+    assert group_id[0] != group_id[2]
+    assert len(group_rk) == 2
 
 
-def test_cluster_embeddings_returns_int_array():
-    emb = np.eye(3)
-    labels, cosines = cluster_embeddings(emb, "test")
-    assert labels.dtype.kind in ("i", "u")
-    assert cosines.dtype.kind == "f"
+def test_stage1_groups_are_globally_unique_across_recordings():
+    """Two different recordings, each with its own single tight cluster, must
+    never be merged into the same group id just because Stage 1 runs
+    recording-by-recording -- group ids are a flat global namespace."""
+    rng = np.random.default_rng(0)
+    a = _norm(np.tile([1.0, 0.0, 0.0], (3, 1)) + rng.normal(scale=0.005, size=(3, 3)))
+    b = _norm(np.tile([1.0, 0.0, 0.0], (3, 1)) + rng.normal(scale=0.005, size=(3, 3)))
+    emb = np.vstack([a, b])
+    recording_keys = ["rthk/recA"] * 3 + ["rthk/recB"] * 3
+    speaker_tags = [None] * 6
+    group_id, group_rk = stage1_within_recording(emb, recording_keys, speaker_tags)
+    assert group_id[0] != group_id[3]
+    assert group_rk[group_id[0]] == "rthk/recA"
+    assert group_rk[group_id[3]] == "rthk/recB"
 
 
 # ---------------------------------------------------------------------------
-# run_speaker_cluster() — writes centroid_cosine into speakers (T9, 2026-07-25)
+# pooled_centroids() -- Stage 0 quality pre-filter + L2-normalized pooling
+# ---------------------------------------------------------------------------
+
+def test_pooled_centroids_are_l2_normalized():
+    emb = _norm(np.array([[1.0, 0.5, 0.0], [0.9, 0.6, 0.1], [0.0, 1.0, 0.0]]))
+    group_id = np.array([0, 0, 1])
+    quality_ok = np.array([True, True, True])
+    pooled = pooled_centroids(emb, group_id, quality_ok)
+    norms = np.linalg.norm(pooled, axis=1)
+    assert np.allclose(norms, 1.0)
+
+
+def test_pooled_centroids_excludes_low_quality_members():
+    """A group with one high-quality and one low-quality (short/pregate-failed)
+    member must pool using only the high-quality one -- the low-quality
+    embedding is deliberately noisy and must not shift the centroid."""
+    good = np.array([1.0, 0.0, 0.0])
+    bad = np.array([0.0, 0.0, 1.0])  # would badly skew the mean if included
+    emb = _norm(np.vstack([good, good, bad]))
+    group_id = np.array([0, 0, 0])
+    quality_ok = np.array([True, True, False])
+    pooled = pooled_centroids(emb, group_id, quality_ok)
+    assert pooled[0] @ _norm(good.reshape(1, -1))[0] > 0.99
+
+
+def test_pooled_centroids_falls_back_to_all_members_when_none_quality_ok():
+    """A group where every member fails the quality filter must still get a
+    defined centroid (fallback: pool everyone) rather than NaN/undefined."""
+    emb = _norm(np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))
+    group_id = np.array([0, 0])
+    quality_ok = np.array([False, False])
+    pooled = pooled_centroids(emb, group_id, quality_ok)
+    assert not np.isnan(pooled).any()
+    assert np.isclose(np.linalg.norm(pooled[0]), 1.0)
+
+
+# ---------------------------------------------------------------------------
+# stage2_global_link() -- cross-source linking with cannot-link constraint
+# ---------------------------------------------------------------------------
+
+def test_stage2_merges_similar_groups_from_different_recordings():
+    """The whole point of Stage 2: the same presenter's pooled centroid from
+    two different recordings (even different sources) must merge into one
+    final speaker."""
+    pooled = _norm(np.array([[1.0, 0.0, 0.0], [0.98, 0.02, 0.0]]))
+    group_rk = ["rthk/recA", "youtube/recB"]
+    labels = stage2_global_link(pooled, group_rk)
+    assert labels[0] == labels[1]
+
+
+def test_stage2_cannot_link_same_recording_never_merges_even_if_identical():
+    """Two Stage-1 groups from the SAME recording are, by diarization's own
+    evidence, different people -- must never merge even with identical
+    (cosine-distance-zero) centroids. This is the core Stage 2 constraint."""
+    pooled = _norm(np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]))  # identical
+    group_rk = ["rthk/recA", "rthk/recA"]
+    labels = stage2_global_link(pooled, group_rk)
+    assert labels[0] != labels[1]
+
+
+def test_stage2_far_apart_groups_stay_separate():
+    pooled = _norm(np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))
+    group_rk = ["rthk/recA", "youtube/recB"]
+    labels = stage2_global_link(pooled, group_rk)
+    assert labels[0] != labels[1]
+
+
+def test_stage2_single_group_returns_zero():
+    pooled = _norm(np.array([[1.0, 0.0, 0.0]]))
+    labels = stage2_global_link(pooled, ["rthk/recA"])
+    assert list(labels) == [0]
+
+
+def test_enforce_cannot_link_splits_on_set_overlap_not_just_equality():
+    """_enforce_cannot_link must accept frozenset entries (the
+    STAGE2_MAX_GROUPS_EXACT fallback's cross-source pass, where each entry is
+    a per-source cluster carrying every recording_key its members came from)
+    and split on ANY shared element, not require the sets to be equal."""
+    from pipeline.nodes.speaker import _enforce_cannot_link
+
+    labels = np.array([0, 0, 0])
+    keysets = [
+        frozenset({"rthk/recA", "rthk/recA2"}),  # cluster 0's members
+        frozenset({"rthk/recA"}),                # overlaps entry 0 -> must split
+        frozenset({"youtube/recX"}),              # no overlap -> stays with entry 0
+    ]
+    out = _enforce_cannot_link(labels, keysets)
+    assert out[0] == out[2]
+    assert out[0] != out[1]
+
+
+def test_enforce_cannot_link_plain_string_entries_unchanged():
+    """Backward-compat: the common single-recording-key-per-entry case (plain
+    str, not a set) still works exactly as before the set-overlap generalization."""
+    from pipeline.nodes.speaker import _enforce_cannot_link
+
+    labels = np.array([0, 0])
+    out = _enforce_cannot_link(labels, ["rthk/recA", "rthk/recA"])
+    assert out[0] != out[1]
+
+
+def test_stage2_falls_back_to_per_source_plus_cross_source_link(monkeypatch):
+    """Above STAGE2_MAX_GROUPS_EXACT (measured 2026-07-25: the naive single
+    O(G^2) pass OOM-killed a 251GB host at 117,902 real corpus-wide groups),
+    stage2_global_link must switch to per-source linking + a cross-source
+    pass over the resulting per-source cluster centroids -- and still produce
+    the same qualitative result as the direct exact path: same-recording
+    groups stay apart, a genuine cross-source match still merges.
+
+    Design (traced through by hand, not just asserted): A and A2 are two
+    rthk groups from DIFFERENT recordings with near-identical embeddings --
+    they merge within rthk's per-source pass into one cluster. B is a THIRD
+    rthk group sharing A's recording (forced apart from A/A2 by cannot-link,
+    and not diluted away since only one other point sits near it). C is a
+    youtube group matching A/A2's voice. Total groups = 4 > cap(3), so the
+    fallback triggers; rthk's per-source subset (3) and the cross-source
+    pass (3 per-source clusters: {A,A2}, {B}, {C}) both sit exactly at the
+    cap, both must succeed without raising."""
+    monkeypatch.setattr(speaker, "STAGE2_MAX_GROUPS_EXACT", 3)
+    pooled = _norm(np.array([
+        [1.0, 0.0, 0.0],   # rthk group A
+        [1.0, 0.0, 0.0],   # rthk group B -- same recording as A, must stay apart
+        [1.0, 0.0, 0.0],   # rthk group A2 -- different recording, same voice as A
+        [0.98, 0.02, 0.0], # youtube group C -- same voice as A/A2, different source
+    ]))
+    group_rk = ["rthk/recA", "rthk/recA", "rthk/recA2", "youtube/recX"]
+    labels = stage2_global_link(pooled, group_rk)
+    assert len(labels) == 4
+    assert labels[0] != labels[1]  # A vs B: same-recording cannot-link still holds
+    assert labels[0] == labels[2]  # A vs A2: same voice, different recording -> merge
+    assert labels[0] == labels[3]  # A vs C: cross-source match still merges
+    assert labels[1] != labels[3]  # B must not get swept into A/A2/C's cluster either
+
+
+def test_exact_cannot_link_cluster_raises_over_the_cap(monkeypatch):
+    monkeypatch.setattr(speaker, "STAGE2_MAX_GROUPS_EXACT", 2)
+    pooled = _norm(np.eye(3))
+    with pytest.raises(MemoryError):
+        speaker._exact_cannot_link_cluster(pooled, ["a", "b", "c"], 0.45)
+
+
+def test_stage2_average_linkage_dilution_does_not_break_cannot_link():
+    """A single poisoned (same-recording) pairwise distance of 2.0 blocks a
+    DIRECT merge, but average linkage recomputes cluster-to-cluster distance
+    as the mean over every underlying point pair -- once enough OTHER
+    low-distance points merge into one side first, that lone 2.0 entry gets
+    diluted below threshold and an indirect merge goes through anyway.
+    Measured on the real rthk pilot corpus (2026-07-25): 65/596 recordings
+    with >=2 real speaker_tags showed exactly this. This reproduces the
+    dilution synthetically (A and B share a recording and are forced to
+    distance 2.0; 10 near-identical points from 10 OTHER recordings sit
+    almost exactly at A's position, diluting the A-cluster's average distance
+    to B down to ~0.18, well under the 0.45 threshold) and confirms
+    stage2_global_link's post-process still keeps A and B apart."""
+    theta = np.deg2rad(3.0)
+    close = np.array([np.cos(theta), np.sin(theta)])
+    pooled = _norm(np.vstack([
+        [1.0, 0.0],   # A
+        [1.0, 0.0],   # B -- identical direction to A, same recording as A
+        np.tile(close, (10, 1)),  # 10 diluting points, each its own recording
+    ]))
+    group_rk = ["rthk/recA", "rthk/recA"] + [f"rthk/recC{i}" for i in range(10)]
+    labels = stage2_global_link(pooled, group_rk, threshold=0.45)
+    assert labels[0] != labels[1]
+
+
+# ---------------------------------------------------------------------------
+# run_speaker_cluster() — writes centroid_cosine into speakers (T9, 2026-07-25;
+# recomputed against the FINAL Stage-2 centroid as of T39 Phase 2)
 # ---------------------------------------------------------------------------
 
 def test_run_speaker_cluster_writes_centroid_cosine(scratch_conn):
@@ -111,12 +318,47 @@ def test_run_speaker_cluster_writes_centroid_cosine(scratch_conn):
     assert result["total_segments"] == 6
 
     rows = conn.execute(
-        "SELECT id, centroid_cosine FROM speakers ORDER BY id"
+        "SELECT id, centroid_cosine, speaker_id FROM speakers ORDER BY id"
     ).fetchall()
     assert len(rows) == 6
-    for _id, cosine in rows:
+    for _id, cosine, spk_id in rows:
         assert cosine is not None
         assert -1.0 <= cosine <= 1.0
+        assert spk_id.startswith("spk_")
+
+
+def test_run_speaker_cluster_backfills_recording_key_and_links_across_recordings(scratch_conn):
+    """Integration-level check that run_speaker_cluster's own
+    RECORDING_KEY_BACKFILL_SQL safety net runs before Stage 1 (segments here
+    are inserted with recording_key never explicitly set), and that two
+    genuinely different recordings with near-identical embeddings correctly
+    link into one final speaker via Stage 2 -- the opposite of cannot-link,
+    which only blocks groups sharing one recording_key."""
+    conn = scratch_conn
+    vec = np.zeros(192, dtype=np.float64)
+    vec[0] = 1.0
+    for i, stem in enumerate(["recA_seg00001", "recB_seg00001"]):
+        seg_id = f"s{i}"
+        conn.execute(
+            "INSERT INTO segments (id, audio_path, source) VALUES (?, ?, 'rthk')",
+            [seg_id, f"/mnt/Drive2/canto/segments/rthk/{stem}.flac"],
+        )
+        conn.execute(
+            "INSERT INTO speaker_embeddings (id, source, embedding, provenance) "
+            "VALUES (?, 'rthk', ?, 'speaker_embed_node')",
+            [seg_id, vec.tolist()],
+        )
+
+    asyncio.run(run_speaker_cluster(conn=conn, threshold=0.25))
+    rows = conn.execute(
+        "SELECT id, speaker_id FROM speakers ORDER BY id"
+    ).fetchall()
+    assert len(rows) == 2
+    # Different recording_key (recA vs recB) -> Stage 2 is free to merge
+    # identical centroids -- this is the "same presenter, different
+    # recording" case, the opposite of cannot-link, and confirms the two
+    # single-segment recordings did NOT get spuriously kept apart.
+    assert rows[0][1] == rows[1][1]
 
 
 # ---------------------------------------------------------------------------

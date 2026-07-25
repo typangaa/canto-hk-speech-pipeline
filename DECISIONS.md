@@ -2254,3 +2254,103 @@ positioned as a Phase-5 fallback lever, not a Phase-3 blocker; (c) if they do re
 
 **Changed**: `docs/REF_AUDIO_SPEAKER_ID_HANDOFF.md` (new §6), `docs/MANIFEST_SCHEMA.md`
 (`ref_audio` scope + no-speaker-confidence notes). No code, no schema, no re-export.
+
+## 2026-07-25 — T39 Phase 2: two-stage speaker re-clustering, corpus-wide
+
+**What shipped**: `docs/SPEAKER_RECLUSTER_PLAN.md` Phase 2 — replaced
+`cluster_embeddings()`'s single-stage per-source flat clustering (the root cause of the
+6.9x over-split found the same day, see the 2026-07-25 entry above and `pending_task.md`
+T39) with two-stage clustering in `pipeline/nodes/speaker.py`: `stage1_within_recording()`
+(tag-grouping where legacy diarization `speaker_tag`s survive, else exact per-recording
+cosine clustering), `pooled_centroids()` (Stage-0 quality pre-filter: segments failing
+`pregate` or under `CENTROID_QUALITY_MIN_DURATION_SEC=5s` don't pollute the centroid they're
+measured against, still get assigned), `stage2_global_link()` (exact cross-source linking
+of the pooled centroids, cannot-link on `recording_key`). `run_speaker_cluster()` rewritten
+to load+cluster+write the whole in-scope corpus as one pass instead of per-source.
+`speaker_id` naming changed `{source}_NNN` → global `spk_NNNNNN` (every segment's
+`speaker_id` changed, as the plan doc's §8 flagged it would). Frozen
+`metadata/labels/speaker_calibration.json` (v1): `stage_merge_cosine=0.55` →
+`distance_threshold=0.45`, same versioned-constants discipline as
+`pause_calibration.json`. `_CLUSTER_SAMPLE_MAX` and the old sample-then-assign fallback are
+deleted entirely.
+
+**Bug found and fixed during the rthk pilot (real data, not synthetic)**: average-linkage
+cluster-to-cluster distance is a mean over every underlying point pair, so the cannot-link
+trick (forcing a same-recording pair's distance to 2.0) blocks a *direct* merge but not an
+*indirect* one — once enough other low-distance points merge into one side first, that
+single 2.0 entry dilutes below `distance_threshold` and the merge goes through anyway. First
+real `speaker.cluster --sources rthk` run: 65/596 rthk recordings with ≥2 real
+`speaker_tag`s collapsed two distinct tags into one final `speaker_id`. Fixed with
+`_enforce_cannot_link()`, a deterministic O(G) post-process: any final cluster containing
+2+ entries whose recording_key sets overlap keeps the first (by index) and splits every
+other conflicting entry into its own fresh singleton label. Re-ran the pilot after the fix:
+violations 596→0.
+
+**Second bug found by hand-tracing (before it touched real data)**: the plan doc's Stage 2
+was designed as one O(G²) exact pass over every pooled centroid in scope. The real
+corpus-wide group count (117,902) was 2.7x the plan's ~44k estimate — the naive single-pass
+attempt OOM-killed the process (confirmed via `dmesg`: anon-rss ~252GB on a 251GB host).
+Implemented the plan doc's own prescribed fallback (`STAGE2_MAX_GROUPS_EXACT=90,000`): exact
+linking within each source first, then a second exact pass linking the resulting per-source
+cluster centroids across sources. While building this, found that a naive version of the
+cross-source pass (using a placeholder/dummy key per per-source cluster to skip cannot-link
+masking, reasoning "different sources can never share a recording_key") is wrong: two
+per-source clusters correctly kept apart by cannot-link in the first pass could still
+spuriously re-merge in the second pass if their centroids happened to coincide, silently
+reintroducing the exact violation the first pass had just fixed. `_enforce_cannot_link()`
+generalized to accept a `frozenset[str]` of every recording_key a rolled-up cluster's members
+came from, split on set-overlap rather than string equality — makes the constraint
+transitive through the two-level rollup. Caught by hand-tracing a synthetic scenario before
+ever running against real data; both bugs are now covered by regression tests in
+`tests/test_speaker_node.py` (`test_stage2_average_linkage_dilution_does_not_break_cannot_link`,
+`test_stage2_falls_back_to_per_source_plus_cross_source_link`,
+`test_enforce_cannot_link_splits_on_set_overlap_not_just_equality`).
+
+**Corpus-wide run** (full `corpus.duckdb` backup taken first:
+`metadata/corpus.duckdb.pre_t39_phase2_pilot_backup`, 5.4GB): 1,241,586 segments → 117,902
+Stage-1 recording-speaker groups → **17,000 final speakers** (raw whole-`speakers`-table
+count, was 14,330 under the old algorithm — a real increase, not a regression: the old
+algorithm's large-source sample-then-assign path structurally capped big sources' cluster
+count near their ~12,000-sample size regardless of true diversity, which suppressed the
+total count as an artifact, not an accuracy win). Took 645s (Stage 2's youtube per-source
+pass, 83,944 groups, was the dominant cost at ~6 min).
+
+**§6 validation table** (measured before vs. after, both from the live catalog / a
+pre-change backup):
+
+| Metric | Before | After | Target |
+|---|---|---|---|
+| Over-split (38 diarization-proven single-speaker files ≥20 segs, 3,457 segs — grew from 29 since the plan doc was drafted, re-measured against live data) | 205 distinct `speaker_id` (5.39x) | 71 (1.87x) | ≤46 (1.2x) |
+| Merge error (2,226 recordings with ≥2 real `speaker_tag`s) | 0 violations | 0 violations | must not rise |
+| Total speakers (raw, whole corpus) | 14,330 | 17,000 | — |
+| Manifest-eligible speakers (`manifest.export`'s `n_speakers`) | 11,419 | **5,458** | — |
+| Hours/speaker (corpus-wide) | not previously measured | p50 0.003h, p90 0.058h, max 78.0h, sum 2706.5h | record |
+
+**Target not fully met — stated, not hidden.** Over-split improved 5.39x→1.87x, a large
+reduction, but sits above the plan doc's stated ≤1.2x target. The manifest-facing number
+(what canto-tts actually consumes) improved more sharply: 11,419→5,458 distinct speakers
+across the training-eligible pool, a 52% reduction — the practically load-bearing metric,
+since `quality_tier`/tier-gated eligibility filters out a large share of the raw corpus'
+noisier/duplicate-prone tail. Plausible contributors to the residual gap, not yet isolated:
+(a) `STAGE_MERGE_COSINE=0.55`'s own measured FRR is 10.04% — some genuine same-speaker pairs
+are expected to never merge by design, an explicit purity-over-recall trade-off the plan doc
+states outright ("merge errors are far more damaging... than residual over-split"); (b) the
+STAGE2_MAX_GROUPS_EXACT fallback's two-level (per-source, then cross-source) linking is an
+approximation of one true global pass — a group's per-source neighbors can shift its rolled
+up cluster centroid differently than a genuinely global comparison would, plausibly costing
+some cross-source merges a single global pass would have found. Neither is quantified yet.
+
+**Manifest re-export**: `manifest.export`/`report.build` re-run — 746,474 entries / 1,689.0h
+unchanged (speaker_id doesn't gate manifest eligibility), n_speakers 11,419→5,458, tier
+counts unchanged. 10/10 acceptance criteria PASS, overall READY. `pipe catalog verify`
+17/17 PASS both before and after. Full `pytest` 568/568 passed;
+`tests/test_catalog.py::test_manifest_build_matches_expected_corpus_totals`'s
+`BASELINE_SPEAKERS` updated 11419→5458 per that test's own "update only after an
+intentional, verified `manifest.export` re-run" policy.
+
+**Not done / left open**: canto-tts must re-consume the new manifest in full — every
+segment's `speaker_id` and `ref_audio` pairing changed (plan doc §8, unchanged). The
+residual 1.87x over-split is not further isolated or re-tuned this session — left as a
+documented, quantified gap rather than a silent "target met" close-out. Corpus-wide backup
+(`corpus.duckdb.pre_t39_phase2_pilot_backup`, 5.4GB) not yet deleted, pending a further
+session's sanity pass. `pending_task.md` T39 moved to Done with this entry's numbers.

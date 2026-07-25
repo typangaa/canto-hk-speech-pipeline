@@ -488,9 +488,10 @@ async def _run_many_adapt_speaker_embed(args: argparse.Namespace, conn) -> dict:
 async def _run_many_adapt_speaker_cluster(args: argparse.Namespace, conn) -> dict:
     from pipeline.nodes.speaker import run_speaker_cluster
     sources = [s.strip() for s in args.sources.split(",")] if args.sources else None
-    return await run_speaker_cluster(
-        conn=conn, threshold=args.threshold, sources=sources, limit=args.limit,
-    )
+    kwargs = {"conn": conn, "sources": sources, "limit": args.limit}
+    if args.threshold is not None:
+        kwargs["threshold"] = args.threshold
+    return await run_speaker_cluster(**kwargs)
 
 
 async def _run_many_adapt_speaker_turns(args: argparse.Namespace, conn) -> dict:
@@ -1033,11 +1034,10 @@ def cmd_run_speaker_cluster(args: argparse.Namespace) -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     sources = [s.strip() for s in args.sources.split(",")] if args.sources else None
-    result = asyncio.run(run_speaker_cluster(
-        threshold=args.threshold,
-        sources=sources,
-        limit=args.limit,
-    ))
+    kwargs = {"sources": sources, "limit": args.limit}
+    if args.threshold is not None:
+        kwargs["threshold"] = args.threshold
+    result = asyncio.run(run_speaker_cluster(**kwargs))
     print(f"\nDone: {result}")
     return 0
 
@@ -1340,12 +1340,14 @@ def main() -> int:
                                        "re-queue rows whose sidecar is missing (e.g. orphaned by "
                                        "the filtered/ tree retirement) -- slower, opt-in repair pass")
     p_run_spk_embed.set_defaults(func=cmd_run_speaker_embed)
-    p_run_spk_cluster = run_sub.add_parser("speaker.cluster", help="P3: cross-file speaker clustering (CPU, whole-source recompute)")
-    p_run_spk_cluster.add_argument("--threshold", type=float, default=0.25)
+    p_run_spk_cluster = run_sub.add_parser("speaker.cluster", help="T39 Phase 2: two-stage speaker clustering (CPU, whole-scope recompute)")
+    p_run_spk_cluster.add_argument("--threshold", type=float, default=None,
+                                    help="override the frozen speaker_calibration.json distance threshold "
+                                         "(default: None, uses the calibrated value -- only override for testing)")
     p_run_spk_cluster.add_argument("--sources", default=None,
                                     help="comma-separated source allow-list (default: all sources)")
     p_run_spk_cluster.add_argument("--limit", type=int, default=None,
-                                    help="cap segments loaded per source (testing)")
+                                    help="cap total segments loaded (testing)")
     p_run_spk_cluster.set_defaults(func=cmd_run_speaker_cluster)
     p_run_embed_backfill = run_sub.add_parser("embed.backfill", help="one-time (2026-07-12): migrate existing .embed.npy sidecar contents into speaker_embeddings.embedding (I/O optimization Phase 3)")
     p_run_embed_backfill.add_argument("--limit", type=int, default=None)

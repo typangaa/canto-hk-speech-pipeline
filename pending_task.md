@@ -14,49 +14,7 @@ Source: round-2 post-execution review of `docs/archive/PIPELINE_REVIEW_2026-07-1
 
 ## 🔴 Tier 1 — data-trust-critical, do first
 
-### T39. Speaker re-clustering — `speaker_id` is 6.9× over-split (found 2026-07-25)
-- **Full plan**: `docs/SPEAKER_RECLUSTER_PLAN.md` — read that, not this summary.
-- **Why Tier 1**: `speaker_id` feeds canto-tts's speaker-embedding/conditioning table
-  *and* its ref-audio selection (owner confirmed 2026-07-25). Measured against the 29
-  raw files diarization proves contain exactly one speaker, the pipeline assigns
-  **199 distinct `speaker_id`s (6.9× over-split)** — one voice fragmented across dozens
-  of IDs corrupts the identity space directly. The manifest's unique-speaker count is
-  an overcount of roughly that order.
-- **Root cause** (two compounding defects in `cluster_embeddings()`,
-  `pipeline/nodes/speaker.py:658`): (a) `distance_threshold=0.25` merges only at
-  cosine ≥ 0.75, but the measured operating point on this corpus is 0.55 — **48.3% of
-  genuine same-speaker pairs sit below 0.75 and can never merge**; (b) every source
-  exceeds `_CLUSTER_SAMPLE_MAX=12000`, so all take the sample-then-assign path, whose
-  "centroids" average only 2.1–2.8 sampled points and which `argmax`-assigns the
-  remaining ~98% of the corpus with no distance threshold at all.
-- **Not** a `centroid_cosine` problem — see the T9 addendum in the Done section:
-  measurement *refuted* the AS-Norm/PLDA-calibration hypothesis. Raw centroid-space
-  EER is 4.82%, and @0.75 it catches 95.4% of wrong assignments. The T9 sanity check
-  failed because it was validated against `not_single_speaker` flags (intra-segment
-  voice mixing), a failure mode centroid cosine cannot detect by construction.
-- **Thresholds are measured, not borrowed**: hard trial set of 217 recordings /
-  852 recording-speakers / 87,733 genuine + 263,273 same-recording impostor pairs,
-  built with zero human annotation from legacy `_segments.jsonl` sidecars. Hard EER
-  5.12% @ 0.468; purity-biased point **0.55** (FRR 10.0%, FAR 1.19%).
-- **Owner decisions 2026-07-25**: full re-cluster (every `speaker_id` changes) ·
-  purity-biased operating point · cross-source global stage 2 · `centroid_cosine`
-  stays **audit-only, no gate** · backfill recording linkage · import sidecar
-  `speaker_tag` where free, do **not** re-run diarization for the rest.
-- **Blocks nothing upstream**, but canto-tts must re-consume the manifest in full
-  afterwards — new and old `speaker_id`/`ref_audio` cannot be mixed.
-- **Phase 1 DONE (2026-07-25)**: schema (`segments.recording_key`, `segment_turns`,
-  `recording_turns_scan`) + `speaker.turns` node, registered in `RUN_MANY_ADAPTERS` +
-  CLI, 8 new tests (`tests/test_segment_turns.py`) + a `run_speaker_turns` conn-injection
-  test in `tests/test_run_many.py`, all 554 suite tests pass. Ran corpus-wide (not just
-  the rthk pilot — Phase 1 is pure recording-linkage backfill, additive-only, nothing
-  downstream reads these columns yet, so no reason to bound it): `segments.recording_key`
-  100% backfilled (1,241,610/1,241,610), `raw_id` 92.7% (1,151,109) — both match the
-  measured estimates in the plan doc almost exactly. `speaker.turns` imported real
-  `SPEAKER_NN` tags for **2,487/11,069 recordings (22.5%)** — 379,980 `segment_turns`
-  rows — matching the plan's ~22%/~2,350 estimate. `pipe catalog verify`: 17/17 PASS.
-- **Next action**: Phase 2 (`cluster_embeddings` rewrite — two-stage clustering, frozen
-  `speaker_calibration.json`). Pilot on `rthk` only and report the §6 validation table
-  before going corpus-wide — that pilot gate is Phase 2's, not Phase 1's.
+(none currently — T39 done 2026-07-25, see Done section)
 
 ---
 
@@ -335,6 +293,40 @@ the prior 2026-07-17 update; see Done section for what actually landed and when.
 ## Done
 
 > Entries dated 2026-07-16 and earlier rotated out to `DECISIONS.md` (2026-07-19 cleanup pass) to keep this file to the recent working window — same rotation `PROGRESS.md` uses. Full history is in `DECISIONS.md`, chronological, nothing lost.
+
+### T39. Speaker re-clustering — two-stage rewrite, corpus-wide — done 2026-07-25
+- **What**: full plan `docs/SPEAKER_RECLUSTER_PLAN.md`; full write-up `DECISIONS.md`
+  2026-07-25 "T39 Phase 2" entry — read that for the complete story, this is a summary.
+  Phase 1 (recording linkage) done earlier the same day. Phase 2 replaced
+  `cluster_embeddings()`'s single-stage per-source flat clustering (measured 6.9x
+  over-split root cause) with two-stage clustering: `stage1_within_recording()` +
+  `pooled_centroids()` + `stage2_global_link()` in `pipeline/nodes/speaker.py`, frozen
+  `metadata/labels/speaker_calibration.json` (v1, `stage_merge_cosine=0.55`).
+- **Two real bugs found and fixed before/during rollout** (both now regression-tested):
+  (1) average-linkage dilution let the cannot-link constraint get silently violated once
+  enough other low-distance points joined a cluster (measured live: 65/596 rthk
+  recordings) — fixed with `_enforce_cannot_link()`, a deterministic post-process pass;
+  (2) the real corpus produced 117,902 Stage-1 groups (2.7x the plan's ~44k estimate),
+  OOM-killing the naive single-pass Stage 2 (confirmed via `dmesg`, ~252GB RSS on a
+  251GB host) — implemented the plan's own per-source-then-cross-source fallback
+  (`STAGE2_MAX_GROUPS_EXACT=90,000`), and while building it found the cross-source pass
+  needs each per-source cluster's FULL recording_key set (not a placeholder) to keep the
+  constraint transitive through the rollup — caught by hand-tracing before it ever hit
+  real data.
+- **Corpus-wide run**: 1,241,586 segments → 117,902 groups → 17,000 raw speakers (was
+  14,330). Manifest-eligible speakers (the number canto-tts actually consumes):
+  **11,419 → 5,458 (52% reduction)**. Over-split on the 38 known single-speaker files:
+  205→71 distinct `speaker_id` (5.39x→1.87x) — a large improvement but **short of the
+  plan's stated ≤1.2x target**, documented rather than silently claimed met; two
+  plausible unquantified contributors noted in the DECISIONS.md entry. Merge error held
+  at 0/2,226 recordings both before and after.
+- **Verify**: `manifest.export`/`report.build` re-run (746,474 entries/1,689.0h unchanged,
+  10/10 acceptance criteria PASS), `pipe catalog verify` 17/17 PASS, full `pytest`
+  568/568 passed, `test_manifest_build_matches_expected_corpus_totals`'s
+  `BASELINE_SPEAKERS` updated 11419→5458.
+- **Not done**: canto-tts must re-consume the new manifest/`speaker_id`/`ref_audio` in
+  full (every value changed). Residual 1.87x over-split not further isolated or re-tuned.
+  `corpus.duckdb.pre_t39_phase2_pilot_backup` (5.4GB) not yet deleted.
 
 ### T9. Speaker-centroid cosine pruning — mechanism built, gating deferred — done 2026-07-25
 - **What**: owner approved implementing at the literature-standard threshold (cosine <

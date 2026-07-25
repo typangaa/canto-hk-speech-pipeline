@@ -154,7 +154,9 @@ def test_run_speaker_cluster_uses_injected_conn(scratch_conn, monkeypatch):
 
     result = asyncio.run(run_speaker_cluster(conn=scratch_conn))
 
-    assert result == {"sources_processed": 0, "total_segments": 0, "total_speakers": 0}
+    assert result == {
+        "sources_processed": 0, "total_segments": 0, "total_speakers": 0, "run_id": None,
+    }
 
 
 def test_run_lang_screen_auto_uses_injected_conn(scratch_conn, monkeypatch):
