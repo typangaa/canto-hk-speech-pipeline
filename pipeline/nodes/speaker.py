@@ -1028,6 +1028,233 @@ async def run_embed_backfill(*, conn=None, limit: int | None = None,
     return {"scanned": scanned, "backfilled": backfilled, "errors": errors, "run_id": run_id}
 
 
+# ===========================================================================
+# speaker.turns -- T39 Phase 1 (docs/SPEAKER_RECLUSTER_PLAN.md): recording
+# linkage + legacy diarization speaker_tag import
+# ===========================================================================
+
+# Step 1: backfill segments.recording_key for every row where NULL. Pure SQL,
+# no I/O -- derived entirely from audio_path, so this is 100% coverage and
+# safe to re-run every invocation (WHERE recording_key IS NULL is itself the
+# anti-join; a fully-backfilled corpus makes this a zero-row no-op).
+RECORDING_KEY_BACKFILL_SQL = r"""
+    UPDATE segments
+    SET recording_key = source || '/' || regexp_replace(
+        regexp_extract(audio_path, '[^/]+$'),
+        '_seg[0-9]+\.(flac|wav)$', ''
+    )
+    WHERE recording_key IS NULL
+"""
+
+# Step 2: backfill segments.raw_id for every row where NULL, via the
+# recording_key's last '_'-delimited token (the raw file's video/episode id)
+# equi-joined to raw_files.raw_id. Convenience only (~92% resolvable) --
+# nothing in the T39 plan depends on raw_id; recording_key is authoritative.
+RAW_ID_BACKFILL_SQL = r"""
+    UPDATE segments
+    SET raw_id = rf.raw_id
+    FROM raw_files rf
+    WHERE segments.raw_id IS NULL
+      AND segments.recording_key IS NOT NULL
+      AND rf.raw_id = regexp_extract(segments.recording_key, '[^_]+$')
+"""
+
+TURNS_DISCOVER_SQL = """
+    SELECT DISTINCT s.recording_key
+    FROM segments s
+    LEFT JOIN recording_turns_scan rts ON rts.recording_key = s.recording_key
+    WHERE s.recording_key IS NOT NULL AND rts.recording_key IS NULL
+    ORDER BY 1
+"""
+
+
+def discover_turns(conn) -> list[str]:
+    """Return recording_key values not yet scanned by speaker.turns (anti-join
+    against recording_turns_scan, which always gets a row regardless of
+    outcome -- see run_speaker_turns docstring)."""
+    return [row[0] for row in conn.execute(TURNS_DISCOVER_SQL).fetchall()]
+
+
+def _scan_sidecar(recording_key: str, segments_root: Path) -> dict:
+    """I/O task: read the legacy `{segments_root}/{source}/{stem}_segments.jsonl`
+    sidecar for *recording_key*, designed to run inside a ThreadPoolExecutor.
+
+    Returns {"recording_key", "sidecar_found", "tags"} where `tags` maps
+    seg_path basename -> {"speaker_tag", "start_sec", "end_sec"}, containing
+    ONLY real SPEAKER_NN tags -- SPEAKER_UNKNOWN and unset tags are dropped
+    here so callers never need to re-check.
+    """
+    source, stem = recording_key.split("/", 1)
+    sidecar = segments_root / source / f"{stem}_segments.jsonl"
+    if not sidecar.exists():
+        return {"recording_key": recording_key, "sidecar_found": False, "tags": {}}
+
+    tags: dict[str, dict] = {}
+    try:
+        for line in sidecar.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            tag = d.get("speaker_tag")
+            seg_path = d.get("seg_path")
+            if not tag or tag == "SPEAKER_UNKNOWN" or not seg_path:
+                continue
+            tags[Path(seg_path).name] = {
+                "speaker_tag": tag,
+                "start_sec": d.get("start_sec"),
+                "end_sec": d.get("end_sec"),
+            }
+    except Exception as e:
+        log.warning(f"speaker.turns: failed to read sidecar {sidecar}: {e}")
+        return {"recording_key": recording_key, "sidecar_found": True, "tags": {}}
+
+    return {"recording_key": recording_key, "sidecar_found": True, "tags": tags}
+
+
+async def run_speaker_turns(
+    *,
+    conn=None,
+    batch_size: int = 500,
+    limit: int | None = None,
+) -> dict:
+    """Supervisor coroutine for the speaker.turns DAG node (T39 Phase 1).
+
+    Three idempotent steps:
+      1. RECORDING_KEY_BACKFILL_SQL -- fills segments.recording_key for every
+         NULL row (pure SQL, 100% coverage).
+      2. RAW_ID_BACKFILL_SQL -- fills segments.raw_id for every NULL row where
+         resolvable via recording_key (pure SQL, convenience only).
+      3. For every recording_key not yet in recording_turns_scan (anti-join,
+         see discover_turns), read the legacy `_segments.jsonl` sidecar if one
+         exists, write segment_turns rows for real SPEAKER_NN tags matched to
+         a segments.id by basename, and ALWAYS write a recording_turns_scan
+         marker row -- so a recording with no sidecar, or a sidecar that's
+         entirely SPEAKER_UNKNOWN, is never re-scanned on the next run.
+
+    conn: optional pre-opened DuckDB connection (or cursor) -- pass one when
+    running alongside other nodes under `pipe run-many`. Defaults to a fresh
+    self-managed connect() for standalone `pipe run speaker.turns` usage.
+    """
+    from datetime import datetime, timezone
+
+    from config.storage_layout import path as storage_path
+    from pipeline.catalog.catalog import connect, upsert_rows
+    from pipeline.orchestrator.journal import new_run_id, record_batch
+
+    conn = conn or connect()
+    run_id = new_run_id("speaker.turns")
+
+    conn.execute(RECORDING_KEY_BACKFILL_SQL)
+    log.info("speaker.turns: recording_key backfill done")
+    conn.execute(RAW_ID_BACKFILL_SQL)
+    log.info("speaker.turns: raw_id backfill done")
+
+    recording_keys = discover_turns(conn)
+    if limit:
+        recording_keys = recording_keys[:limit]
+    log.info(f"speaker.turns: {len(recording_keys)} recording(s) not yet scanned")
+    if not recording_keys:
+        return {"scanned": 0, "with_sidecar": 0, "turns_written": 0, "run_id": run_id}
+
+    segments_root = storage_path("segments_root")
+    io_workers = min(32, (os.cpu_count() or 4) * 4)
+
+    scanned = 0
+    with_sidecar = 0
+    turns_written = 0
+    t0 = time.time()
+
+    with ThreadPoolExecutor(max_workers=io_workers) as pool:
+        for batch in _batches(recording_keys, batch_size):
+            scan_results = list(pool.map(
+                lambda rk: _scan_sidecar(rk, segments_root), batch
+            ))
+
+            # Resolve basename -> segment id, scoped to recordings in this
+            # batch that actually yielded real tags (skip the query entirely
+            # otherwise -- the common case for freshly-cut, never-diarized-
+            # by-the-legacy-script recordings).
+            keys_with_tags = [r["recording_key"] for r in scan_results if r["tags"]]
+            basename_to_id: dict[str, str] = {}
+            if keys_with_tags:
+                placeholders = ",".join("?" for _ in keys_with_tags)
+                seg_rows = conn.execute(
+                    f"SELECT id, audio_path FROM segments "
+                    f"WHERE recording_key IN ({placeholders})",
+                    keys_with_tags,
+                ).fetchall()
+                basename_to_id = {Path(p).name: sid for sid, p in seg_rows}
+
+            turn_rows = []
+            scan_marker_rows = []
+            now = datetime.now(timezone.utc)
+            for r in scan_results:
+                rk = r["recording_key"]
+                tags = r["tags"]
+                n_written = 0
+                for basename, info in tags.items():
+                    seg_id = basename_to_id.get(basename)
+                    if seg_id is None:
+                        continue
+                    turn_rows.append({
+                        "id": seg_id,
+                        "recording_key": rk,
+                        "speaker_tag": info["speaker_tag"],
+                        "start_sec": info["start_sec"],
+                        "end_sec": info["end_sec"],
+                        "provenance": "legacy_sidecar",
+                    })
+                    n_written += 1
+                scan_marker_rows.append({
+                    "recording_key": rk,
+                    "sidecar_found": r["sidecar_found"],
+                    "n_tagged_segments": n_written,
+                    "n_distinct_tags": len({t["speaker_tag"] for t in tags.values()}) if tags else 0,
+                    "provenance": (
+                        "legacy_sidecar" if n_written > 0
+                        else "no_sidecar" if not r["sidecar_found"]
+                        else "no_real_tags"
+                    ),
+                    "scanned_at": now,
+                })
+                if r["sidecar_found"]:
+                    with_sidecar += 1
+                scanned += 1
+
+            if turn_rows:
+                upsert_rows(conn, "segment_turns", turn_rows, ["id"])
+                turns_written += len(turn_rows)
+            # Always write the scan marker, even for recordings with zero
+            # turn_rows -- this is what makes discover_turns' anti-join
+            # terminate instead of re-scanning forever.
+            upsert_rows(conn, "recording_turns_scan", scan_marker_rows, ["recording_key"])
+            record_batch(
+                conn, run_id, "speaker.turns",
+                [r["recording_key"] for r in scan_marker_rows], "ok",
+            )
+            rate = scanned / (time.time() - t0) if time.time() > t0 else 0.0
+            log.info(
+                f"speaker.turns: {scanned}/{len(recording_keys)} recordings scanned "
+                f"({rate:.1f}/s), {with_sidecar} had a sidecar, {turns_written} turn rows written"
+            )
+
+    elapsed = time.time() - t0
+    log.info(
+        f"speaker.turns DONE: {scanned} scanned, {with_sidecar} with sidecar, "
+        f"{turns_written} turn rows written, {elapsed:.0f}s, run_id={run_id}"
+    )
+    return {
+        "scanned": scanned,
+        "with_sidecar": with_sidecar,
+        "turns_written": turns_written,
+        "run_id": run_id,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Subprocess entry point (speaker.embed GPU worker only;
 # speaker.cluster has no subprocess)

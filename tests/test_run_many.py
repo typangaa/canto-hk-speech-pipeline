@@ -26,7 +26,12 @@ from pipeline.nodes.rebalance import run_rebalance_copy, run_rebalance_delete_ve
 from pipeline.nodes import recover_orphans
 from pipeline.nodes.recover_orphans import run_recover_orphans
 from pipeline.nodes.segment import run_pregate_snr, run_segment_diarize, run_segment_vad_cut
-from pipeline.nodes.speaker import run_embed_backfill, run_speaker_cluster, run_speaker_embed
+from pipeline.nodes.speaker import (
+    run_embed_backfill,
+    run_speaker_cluster,
+    run_speaker_embed,
+    run_speaker_turns,
+)
 from pipeline.nodes.calibrate import run_calibrate_sample
 from pipeline.nodes.tier import run_tier_assign
 
@@ -345,6 +350,19 @@ def test_run_embed_backfill_uses_injected_conn(scratch_conn, monkeypatch):
     result = asyncio.run(run_embed_backfill(conn=scratch_conn))
 
     assert result == {"scanned": 0, "backfilled": 0, "errors": 0}
+
+
+def test_run_speaker_turns_uses_injected_conn(scratch_conn, monkeypatch):
+    def _boom(*a, **kw):
+        raise AssertionError("run_speaker_turns must not call connect() when conn is given")
+
+    monkeypatch.setattr("pipeline.catalog.catalog.connect", _boom)
+
+    result = asyncio.run(run_speaker_turns(conn=scratch_conn))
+
+    assert result["scanned"] == 0
+    assert result["with_sidecar"] == 0
+    assert result["turns_written"] == 0
 
 
 def test_run_rebalance_copy_uses_injected_conn(scratch_conn, monkeypatch):

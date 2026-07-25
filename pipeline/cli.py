@@ -493,6 +493,11 @@ async def _run_many_adapt_speaker_cluster(args: argparse.Namespace, conn) -> dic
     )
 
 
+async def _run_many_adapt_speaker_turns(args: argparse.Namespace, conn) -> dict:
+    from pipeline.nodes.speaker import run_speaker_turns
+    return await run_speaker_turns(conn=conn, batch_size=args.batch, limit=args.limit)
+
+
 async def _run_many_adapt_lang_screen_auto(args: argparse.Namespace, conn) -> dict:
     from pipeline.nodes.lang_screen import run_lang_screen_auto
     devices = [d.strip() for d in args.devices.split(",")]
@@ -650,6 +655,7 @@ RUN_MANY_ADAPTERS = {
     "ingest.commit": _run_many_adapt_ingest_commit,
     "speaker.embed": _run_many_adapt_speaker_embed,
     "speaker.cluster": _run_many_adapt_speaker_cluster,
+    "speaker.turns": _run_many_adapt_speaker_turns,
     "lang_screen.auto": _run_many_adapt_lang_screen_auto,
     "tier.assign": _run_many_adapt_tier_assign,
     "quality_tier.assign": _run_many_adapt_quality_tier_assign,
@@ -1048,6 +1054,18 @@ def cmd_run_embed_backfill(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_run_speaker_turns(args: argparse.Namespace) -> int:
+    import asyncio
+    import logging
+
+    from pipeline.nodes.speaker import run_speaker_turns
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    result = asyncio.run(run_speaker_turns(batch_size=args.batch, limit=args.limit))
+    print(f"\nDone: {result}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="pipe")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1332,6 +1350,12 @@ def main() -> int:
     p_run_embed_backfill = run_sub.add_parser("embed.backfill", help="one-time (2026-07-12): migrate existing .embed.npy sidecar contents into speaker_embeddings.embedding (I/O optimization Phase 3)")
     p_run_embed_backfill.add_argument("--limit", type=int, default=None)
     p_run_embed_backfill.set_defaults(func=cmd_run_embed_backfill)
+    p_run_spk_turns = run_sub.add_parser("speaker.turns", help="T39 Phase 1: backfill segments.recording_key/raw_id + import real speaker_tag turns from legacy _segments.jsonl sidecars")
+    p_run_spk_turns.add_argument("--batch", type=int, default=500,
+                                  help="recording_key batch size for the sidecar-scan pass")
+    p_run_spk_turns.add_argument("--limit", type=int, default=None,
+                                  help="process only the first N discovered recordings (testing)")
+    p_run_spk_turns.set_defaults(func=cmd_run_speaker_turns)
     p_run_tier = run_sub.add_parser("tier.assign", help="P4: verification-confidence tier (gold/auto_gold/silver/bronze/excluded), CPU in-supervisor")
     p_run_tier.add_argument("--batch", type=int, default=5000)
     p_run_tier.add_argument("--limit", type=int, default=None)

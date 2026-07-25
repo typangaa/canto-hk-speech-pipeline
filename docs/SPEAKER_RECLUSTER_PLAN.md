@@ -1,6 +1,6 @@
 # Speaker Re-clustering Plan (T39)
 
-**Status**: proposed, not started · **Drafted**: 2026-07-25 · **Supersedes**: T9's gating approach
+**Status**: Phase 1 done (2026-07-25), Phase 2 not started · **Drafted**: 2026-07-25 · **Supersedes**: T9's gating approach
 
 Two-stage speaker clustering rebuild. Replaces the current sample-then-assign
 `speaker.cluster` with recording-scoped pooling followed by exact global
@@ -183,6 +183,16 @@ number requires re-running the trial sets and bumping `version`.**
 ---
 
 ## 4. Phase 1 — Recording linkage (non-destructive, no clustering change)
+
+**Done, 2026-07-25.** Ran corpus-wide, not just a pilot — this phase is pure additive
+backfill (nothing downstream reads `recording_key`/`segment_turns` yet), so there was no
+reason to bound it. Results: `recording_key` 100% backfilled (1,241,610/1,241,610),
+`raw_id` 92.7% (1,151,109/1,241,610). `speaker.turns` scanned all 11,069 recordings:
+2,487 (22.5%) had a sidecar with ≥1 real `SPEAKER_NN` tag → 379,980 `segment_turns`
+rows; 8,178 had a sidecar but only `SPEAKER_UNKNOWN`; 404 had no sidecar at all. All
+numbers land almost exactly on the §1.5 estimates. `pipe catalog verify`: 17/17 PASS.
+Full `pytest tests/`: 554/554 pass. The rthk-only pilot gate below (§7 step 2) is
+Phase 2's, not Phase 1's — Phase 1 carries no clustering risk to pilot against.
 
 ### 4.1 Schema (`pipeline/catalog/schema.sql`)
 

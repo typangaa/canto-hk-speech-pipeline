@@ -504,6 +504,57 @@ ALTER TABLE speakers ADD COLUMN IF NOT EXISTS provenance TEXT;
 -- is literature-standard, provisional pending T1 QA ground truth growth -- see DECISIONS.md.
 ALTER TABLE speakers ADD COLUMN IF NOT EXISTS centroid_cosine DOUBLE;
 
+-- T39 (2026-07-25, docs/SPEAKER_RECLUSTER_PLAN.md Phase 1): recording-scoped
+-- linkage, groundwork for the two-stage speaker re-clustering rewrite (Phase
+-- 2, not yet built). recording_key = source || '/' || stem, stem = the
+-- segment's audio_path basename with the trailing '_seg\d+\.(flac|wav)'
+-- stripped -- 100% coverage, independent of raw_id (which is NULL for 95.5%
+-- of legacy-imported rows and only 92%-ish resolvable even after backfill).
+-- This is the authoritative grouping key for Phase 2's within-recording
+-- clustering stage; raw_id stays a convenience join, nothing in the speaker
+-- re-clustering plan depends on it. Backfilled once by speaker.turns for
+-- every existing NULL row (pure SQL UPDATE, no I/O), then populated going
+-- forward by segment.vad_cut for every newly-created segment.
+ALTER TABLE segments ADD COLUMN IF NOT EXISTS recording_key TEXT;
+CREATE INDEX IF NOT EXISTS idx_segments_recording_key ON segments (recording_key);
+
+-- T39 Phase 1 (speaker.turns node, pipeline/nodes/speaker.py): imports real
+-- per-segment speaker turns from legacy `{segments_root}/{source}/{stem}_segments.jsonl`
+-- sidecars -- free ground truth for Phase 2's Stage 1a (group-by-tag instead
+-- of cosine clustering) wherever pyannote's original diarization tagged real
+-- SPEAKER_NN speakers (measured ~22% of legacy recordings; the rest are
+-- SPEAKER_UNKNOWN and fall through to Stage 1b cosine clustering). Only real
+-- tags are ever written here -- SPEAKER_UNKNOWN rows are skipped entirely so
+-- downstream code can treat "row present" as "trustworthy tag" with no
+-- further filtering. provenance is currently always 'legacy_sidecar'; kept
+-- as a column for a future writer (e.g. if segment.vad_cut starts writing
+-- turns directly for newly-cut segments -- see plan doc §4.3).
+CREATE TABLE IF NOT EXISTS segment_turns (
+    id            TEXT PRIMARY KEY,   -- segments.id
+    recording_key TEXT,
+    speaker_tag   TEXT,               -- real SPEAKER_NN only, never SPEAKER_UNKNOWN
+    start_sec     DOUBLE,
+    end_sec       DOUBLE,
+    provenance    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_segment_turns_recording_key ON segment_turns (recording_key);
+
+-- T39 Phase 1: per-recording completion marker for speaker.turns, same
+-- "always write a row even on the negative outcome" shape as raw_segments
+-- (segment.diarize/vad_cut). Needed because segment_turns itself only ever
+-- gets rows for recordings with real tags -- without a separate marker, a
+-- recording with no sidecar (or a sidecar that's all SPEAKER_UNKNOWN) would
+-- have zero segment_turns rows and speaker.turns' anti-join discovery would
+-- resurface and re-scan it on every single run forever.
+CREATE TABLE IF NOT EXISTS recording_turns_scan (
+    recording_key     TEXT PRIMARY KEY,
+    sidecar_found      BOOLEAN,
+    n_tagged_segments  INTEGER,
+    n_distinct_tags    INTEGER,
+    provenance         TEXT,   -- 'legacy_sidecar' | 'no_sidecar' | 'no_real_tags'
+    scanned_at         TIMESTAMP
+);
+
 -- Future: human-verified transcripts with verifier identity and timestamp.
 CREATE TABLE IF NOT EXISTS verified (
     id          TEXT PRIMARY KEY,

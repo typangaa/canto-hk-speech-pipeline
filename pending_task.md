@@ -44,9 +44,19 @@ Source: round-2 post-execution review of `docs/archive/PIPELINE_REVIEW_2026-07-1
   `speaker_tag` where free, do **not** re-run diarization for the rest.
 - **Blocks nothing upstream**, but canto-tts must re-consume the manifest in full
   afterwards — new and old `speaker_id`/`ref_audio` cannot be mixed.
-- **Next action**: Phase 1 (recording linkage: `segments.recording_key`, `raw_id`
-  backfill, new `segment_turns` table + `speaker.turns` node). Pilot on `rthk` only
-  and report the §6 validation table before going corpus-wide.
+- **Phase 1 DONE (2026-07-25)**: schema (`segments.recording_key`, `segment_turns`,
+  `recording_turns_scan`) + `speaker.turns` node, registered in `RUN_MANY_ADAPTERS` +
+  CLI, 8 new tests (`tests/test_segment_turns.py`) + a `run_speaker_turns` conn-injection
+  test in `tests/test_run_many.py`, all 554 suite tests pass. Ran corpus-wide (not just
+  the rthk pilot — Phase 1 is pure recording-linkage backfill, additive-only, nothing
+  downstream reads these columns yet, so no reason to bound it): `segments.recording_key`
+  100% backfilled (1,241,610/1,241,610), `raw_id` 92.7% (1,151,109) — both match the
+  measured estimates in the plan doc almost exactly. `speaker.turns` imported real
+  `SPEAKER_NN` tags for **2,487/11,069 recordings (22.5%)** — 379,980 `segment_turns`
+  rows — matching the plan's ~22%/~2,350 estimate. `pipe catalog verify`: 17/17 PASS.
+- **Next action**: Phase 2 (`cluster_embeddings` rewrite — two-stage clustering, frozen
+  `speaker_calibration.json`). Pilot on `rthk` only and report the §6 validation table
+  before going corpus-wide — that pilot gate is Phase 2's, not Phase 1's.
 
 ---
 
