@@ -319,6 +319,28 @@ the prior 2026-07-17 update; see Done section for what actually landed and when.
   sample to find a real separating threshold (current n=17 known-bad is too small), or (b)
   investigating whether exact (non-approximate) clustering gives a cleaner cosine signal
   than the sample-then-assign path every source in this corpus currently uses.
+- **2026-07-25 addendum (external best-practice research, no code change)**: two findings
+  that refine (a)/(b) above rather than replace them. **(c) Likely root cause — no score
+  normalization.** Speaker-verification literature is consistent that raw cosine on
+  ECAPA-TDNN embeddings is poorly calibrated on its own; production systems apply AS-Norm
+  (adaptive symmetric score normalization against a cohort) or a PLDA back-end before
+  picking an operating threshold, and pick that threshold from the corpus's own
+  genuine/impostor score distribution (EER point), never a borrowed constant — which is
+  exactly why an imported "literature-standard 0.75" failed the sanity check here: it was
+  never fit to this embedding+clustering setup. **(d) This gate was never really "single
+  speaker per segment"** — that's a structural guarantee from `segment.diarize` +
+  `segment.vad_cut` (Hard Constraint 5), matching how Emilia/WenetSpeech4TTS's published
+  pipelines get single-speaker segments (upstream diarization, not a post-hoc embedding
+  purity filter). `centroid_cosine` actually measures a different thing — cross-recording
+  speaker_id clustering correctness (did this segment get grouped into the right person's
+  bucket) — so any future recalibration should be framed and reported as an ID-linking
+  quality metric, not a single-speaker-segment metric. **(e) The lever to grow (a) already
+  exists and is idle**: `calibrate serve`'s `speaker_ref_segment()` / "Wrong speaker ID"
+  cross-check (added 2026-07-24, commit `42f91fa`) is the right tool to generate real
+  genuine/impostor trial pairs, but only 1 `wrong_speaker_id` flag exists across 499
+  reviewed rows as of today — it's essentially unused. Before any recalibration attempt,
+  deliberately queue/prioritize samples for this cross-check (not just text verification)
+  to build a trial set large enough to locate a real EER point.
 
 ### T38. manifest.build: speaker_id source switched to `speakers` cluster table + `ref_audio` field — done 2026-07-25
 - **What**: canto-tts (sibling repo) sent a normalization proposal asking for one of (a)
