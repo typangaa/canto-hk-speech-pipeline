@@ -1,6 +1,7 @@
 # `ref_audio` + `speaker_id` source switch — response to canto-tts's normalization proposal
 
 > **狀態**:調查 + 決策 + 實現全部完成 · 2026-07-25。
+> §6 係追加回應 canto-tts 嘅 CPM(dynamic pairing)決定 —— 結論係 pipeline 唔需要再加欄位。
 > **對應收到嘅提案**:canto-tts 側文件「Handoff spec 給 canto-hk-speech-pipeline(長遠正規化)」,
 > 建議 (a) 保證 `.embed.npy` sidecar contract / (b) manifest 加 `speaker_conf` / (c) manifest
 > 直接出 `ref_audio`,擇一即可。
@@ -138,3 +139,90 @@ speaker_id 嘅 segment 個值都變咗,因為換咗成個 source column)。**唔
   專門欄位意義不大,冇喺呢輪一齊做。
 - **Global(跨 source)speaker 去重**:未做,`docs/MANIFEST_SCHEMA.md` 一路都有記低呢個係
   未來可能要做嘅嘢,呢次冇擴大範圍。
+
+---
+
+## 6. 追加回應 — canto-tts 嘅 CPM(dynamic pairing)決定,2026-07-25
+
+收到 canto-tts `docs/VOICE_CLONE_RESTORATION_PLAN.md` §4「為何揀 CPM 而唔係現成 static
+pairing」。canto-tts 側**已經實現咗**(commit `9bd2d79`,Phase 1 已跑完)。以下係 pipeline
+側嘅核實結果同回應。**結論:CPM 唔需要 pipeline 加任何新欄位**,但有兩點事實要更正。
+
+### 6.1 CPM 嘅原始動機同 §4 嘅描述有落差
+
+CPM 出自 **VoiceStar**(arXiv 2505.19462,ACL Findings 2026)。原文嘅 CPM =
+訓練時**有時做 continuation**(用 target 自己嘅前段做 prompt),**有時抽同 speaker 另一條
+utterance** 做 reference prompt。主要動機係 **prosody disentanglement** —— 防止 model 將
+「reference 把聲」同「reference 嗰句嘅語氣」纏埋一齊,因為 inference 時只想 clone 音色、
+語氣要跟文本行。
+
+§4 將 CPM 講成「每 epoch 重新 roll → ~5× 有效訓練訊號」,呢個係**次要**效果。實務影響有兩個:
+
+1. Disentanglement 動機直接要求 ref **盡量 cross-recording**(唔同錄音 = 唔同 session /
+   語氣 / 房間),唔淨係 cross-utterance。canto-tts `build_speaker_pairs.py:159-160` 已經有
+   `prefer cross-recording`,方向啱 —— 只係佢喺 §4 冇被列為 CPM 嘅核心理由。
+2. 佢哋 Phase 2 嘅實現係**純 prompt roll**,冇 VoiceStar 嗰個「Continuation」一半。即係
+   嚴格嚟講係 *dynamic prompt sampling*,唔係完整 CPM。呢個唔係 bug,但如果 Phase 5 落到
+   clone CER 11–12.5% 嘅中間帶,補返 continuation 分支係一個未動用嘅旋鈕。
+
+### 6.2 §3 嘅 `_unk` 風險已經過時(但實際影響細過佢哋估)
+
+§3 寫「⚠️ `_unk` 大桶 89,698 records(24.5%)」、風險登記「`_unk` 令 coverage 過低」、
+Phase 1「coverage <60% 就停低 review」。呢啲全部基於**舊 manifest export**。2026-07-25
+(§4.2)之後嘅實測:
+
+| | 舊(v8 用嗰份) | 新 export(已喺 disk) |
+|---|---|---|
+| `_unk` records | 89,698(24.5%) | **24(0.003%)** |
+| real speakers | 5,978 | **11,418** |
+
+不過 Phase 1 實跑結果顯示呢個風險本來就冇兌現:train ref coverage **92.4%**
+(`data/v9_clone/build_pairs_train.log`),遠高過 60% abort 線 —— 佢哋個 ECAPA cos ≥0.70
+gate 喺 `_unk` 桶入面靠 `CAND_CAP=500` 隨機抽樣都撈得返大部分配對。
+
+**所以建議唔好因為呢個而阻住 Phase 3。** 用新 manifest 重建 v8/v9 base 要重跑
+`convert_corpus_to_moss` + encode(3.6GB encoded jsonl),成本唔細,而預期回報只係
+coverage ~92% → ~97% 加 candidate pool 純度上升。合理定位係**Phase 5 fallback 嘅一支
+旋鈕**:如果 clone CER 落喺 11–12.5% 嘅「再 anneal」帶,先至值得用新 manifest 重建;
+如果一嚟就 ≤11%,慳返。
+
+⚠️ 如果真係重建:`--threshold 0.70` 係對住**舊 clustering** 校準嘅,新 export 嘅
+`speaker_id` 分組完全唔同(§4.3 breaking change),必須重跑
+`scripts/calibrate_speaker_threshold.py`,唔可以照抄 0.70。
+
+### 6.3 Pipeline 唔會加 `ref_candidates` 欄位
+
+`ref_candidates` 係 `speaker_id` 嘅一個 **O(N) in-RAM group-by view**,唔係新資訊。
+canto-tts `sft.py:477` 本身已經將全部 records load 晒落每個 rank 嘅 list,一個
+`defaultdict(list)` 就砌到。Materialize 落 `metadata/manifest.jsonl`(而家 1.5GB)要付
+**+11~17%(~130–240MB)**換零新資訊,唔抵。
+
+新 export 實測嘅 pool 充足度:
+
+| 量度 | 結果 |
+|---|---|
+| entries 屬於 ≥6 members 嘅 speaker(K=5 pool 填得滿) | **98.35%** |
+| entries 屬於橫跨 ≥2 個唔同錄音嘅 speaker | **97.74%** |
+| speaker 橫跨錄音數 | median 3,mean 10.4 |
+
+### 6.4 `ref_audio` 嘅定位(保留,但唔係俾 CPM 用)
+
+`ref_audio` 保留唔郁,定位寫入咗 `docs/MANIFEST_SCHEMA.md`:佢係**靜態單一 reference**,
+俾「想要一條同 speaker clip、唔想自己做 pairing」嘅消費者用嘅方便預設值。CPM /
+dynamic-pairing 消費者應該自己 group by `speaker_id`,唔好用呢個欄位 —— 佢正正就係 §4
+批評緊嗰種 static pairing。
+
+順帶一提實測:`ref_audio` 嘅配對入面 **88.90% 已經係 cross-recording**(唔係「隔離
+segment 同一錄音」),所以佢做 static baseline 唔算差,但對 CPM 嚟講價值有限。
+
+### 6.5 Pipeline **冇**可靠嘅 speaker confidence —— 請保留你哋自己個 gate
+
+`speakers.centroid_cosine` 已經全 corpus 計咗,但 **T9(DECISIONS.md 2026-07-25)證實佢
+分唔開好壞**:17 條人手確認 multi-speaker 嘅 segment 得 4 條(23.5%)跌落 0.75 以下,而
+198 條人手 `verified` 嘅有 12 條(6.1%)反而跌穿 —— 兩個分佈嚴重重疊,搵唔到乾淨切點。
+所以 pipeline **刻意唔出**呢個欄位落 manifest(出咗好易俾人當成可信 `speaker_conf` 用)。
+
+實務結論:**唔好因為 `_unk` 跌到 0.003% 就拆走 `build_speaker_pairs.py` 個 ECAPA
+cos ≥0.70 gate。** 我哋 cluster 乾淨咗好多,但**未證明夠純**;你哋嗰個 gate 應該留低做
+獨立檢查。同樣道理,§7 風險登記入面「CPM 餵錯人把聲(唔 crash)」嘅 Phase 1/2 cosine
+assert 係硬性要求 —— pipeline 側冇任何嘢可以替代佢。

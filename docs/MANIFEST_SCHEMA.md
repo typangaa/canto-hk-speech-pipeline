@@ -351,6 +351,26 @@ Roughly 0.3% of entries omit this field (singleton clusters + the `_unk` bucket 
 See `docs/REF_AUDIO_SPEAKER_ID_HANDOFF.md` for the investigation and rationale behind this
 field replacing the `.embed.npy`-sidecar-based pairing approach.
 
+**Scope — this is a *static single* reference, deliberately.** It is a convenience default
+for consumers that want one same-speaker clip and nothing more. It is **not** the right
+input for dynamic/re-rolled reference pairing (e.g. Continuation-Prompt Mixed training,
+where the reference must be resampled per epoch to avoid entangling the reference's prosody
+with speaker identity — VoiceStar, arXiv 2505.19462). Those consumers should build their own
+candidate pool by grouping manifest entries on `speaker_id`: it is an O(N) in-memory
+group-by over data they already hold, so materializing a `ref_candidates` list into the
+manifest would add ~11% file size for zero new information. Measured on the 2026-07-25
+export: 98.4% of entries sit in a speaker with ≥6 manifest-eligible members (a K=5 pool
+fills), 97.7% in a speaker spanning ≥2 distinct source recordings, and 88.9% of the
+`ref_audio` pairs above already happen to be cross-recording.
+
+**No speaker-confidence field is exported, on purpose.** `speakers.centroid_cosine` exists
+corpus-wide in the catalog but was measured (T9, DECISIONS.md 2026-07-25) to not separate
+human-confirmed multi-speaker segments from human-verified good ones at any clean cut point
+— exporting it would invite consumers to treat it as a reliability score it has not earned.
+Consumers that need a per-pair trust signal should keep their own embedding-similarity gate;
+the `speaker_id`'s `_unk` suffix (now only 0.003% of entries) remains the one honest
+cluster-vs-fallback signal the manifest carries.
+
 ---
 
 ### `gender` — string enum

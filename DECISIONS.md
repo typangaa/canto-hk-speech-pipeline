@@ -2215,3 +2215,42 @@ candidate; the rest have ≥1 other member.
   silver-bronze split) — this was purely a speaker_id-source change, no eligibility impact.
 - `pipe catalog verify`: 17/17 PASS. `report.build`: 10/10 acceptance criteria PASS,
   overall READY (unaffected — n_speakers criterion only requires ≥100).
+
+## 2026-07-25 — CPM (dynamic reference pairing): no further manifest fields; `ref_audio` scoped as static-only
+
+**Trigger**: canto-tts's `docs/VOICE_CLONE_RESTORATION_PLAN.md` §4 argued for Continuation-
+Prompt Mixed (CPM) dynamic pairing over the static single-reference pairing, and shipped it
+on their side (commit `9bd2d79`). Question raised for this repo: does CPM require the
+manifest to carry a `ref_candidates` list rather than the single `ref_audio` added earlier
+the same day?
+
+**Decision**: no. Three sub-decisions, documented for consumers in
+`docs/REF_AUDIO_SPEAKER_ID_HANDOFF.md` §6 and `docs/MANIFEST_SCHEMA.md`:
+
+1. **No `ref_candidates` field.** A candidate pool is an O(N) in-memory group-by on
+   `speaker_id` — derivable, not new information. Materializing K=5 paths/ids into the
+   1.5 GB `metadata/manifest.jsonl` costs +11–17% (~130–240 MB) for zero added signal.
+   Measured pool sufficiency on the 2026-07-25 export: 98.35% of entries sit in a speaker
+   with ≥6 manifest-eligible members (a K=5 pool fills), 97.74% in a speaker spanning ≥2
+   distinct source recordings (median 3, mean 10.4 recordings per speaker).
+2. **`ref_audio` kept, but explicitly scoped as a *static single* reference** — a
+   convenience default for single-ref consumers, documented as the wrong input for
+   dynamic/re-rolled pairing. Measured: 88.90% of its pairs are already cross-recording,
+   so it is a reasonable static baseline, just not a CPM input.
+3. **`speakers.centroid_cosine` deliberately NOT exported** to the manifest. T9 (same date)
+   measured it as non-separating between human-confirmed multi-speaker and human-verified
+   good segments; exporting it would invite consumers to treat it as a reliability score it
+   has not earned. Consumers keep their own embedding-similarity gate instead.
+
+**Corrections issued to canto-tts** (in the handoff doc, not acted on here): (a) CPM's
+source (VoiceStar, arXiv 2505.19462) motivates it primarily as *prosody disentanglement*,
+not as ~5× augmentation, which argues for cross-recording references and for the
+"Continuation" half their Phase 2 omits — an unused tuning knob if clone CER lands in the
+11–12.5% band; (b) their §3 `_unk`-bucket risk (24.5%, 89,698 records) is stale — the
+2026-07-25 export drops it to 0.003% (24 rows) — but their own Phase 1 log shows 92.4% ref
+coverage on the old data anyway, so rebuilding the encoded corpus from the new manifest is
+positioned as a Phase-5 fallback lever, not a Phase-3 blocker; (c) if they do rebuild, their
+`--threshold 0.70` was calibrated against the old clustering and must be re-derived.
+
+**Changed**: `docs/REF_AUDIO_SPEAKER_ID_HANDOFF.md` (new §6), `docs/MANIFEST_SCHEMA.md`
+(`ref_audio` scope + no-speaker-confidence notes). No code, no schema, no re-export.
