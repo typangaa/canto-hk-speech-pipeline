@@ -14,7 +14,39 @@ Source: round-2 post-execution review of `docs/archive/PIPELINE_REVIEW_2026-07-1
 
 ## 🔴 Tier 1 — data-trust-critical, do first
 
-(empty — T33 Simplified-Chinese backfill closed 2026-07-23, see Done section)
+### T39. Speaker re-clustering — `speaker_id` is 6.9× over-split (found 2026-07-25)
+- **Full plan**: `docs/SPEAKER_RECLUSTER_PLAN.md` — read that, not this summary.
+- **Why Tier 1**: `speaker_id` feeds canto-tts's speaker-embedding/conditioning table
+  *and* its ref-audio selection (owner confirmed 2026-07-25). Measured against the 29
+  raw files diarization proves contain exactly one speaker, the pipeline assigns
+  **199 distinct `speaker_id`s (6.9× over-split)** — one voice fragmented across dozens
+  of IDs corrupts the identity space directly. The manifest's unique-speaker count is
+  an overcount of roughly that order.
+- **Root cause** (two compounding defects in `cluster_embeddings()`,
+  `pipeline/nodes/speaker.py:658`): (a) `distance_threshold=0.25` merges only at
+  cosine ≥ 0.75, but the measured operating point on this corpus is 0.55 — **48.3% of
+  genuine same-speaker pairs sit below 0.75 and can never merge**; (b) every source
+  exceeds `_CLUSTER_SAMPLE_MAX=12000`, so all take the sample-then-assign path, whose
+  "centroids" average only 2.1–2.8 sampled points and which `argmax`-assigns the
+  remaining ~98% of the corpus with no distance threshold at all.
+- **Not** a `centroid_cosine` problem — see the T9 addendum in the Done section:
+  measurement *refuted* the AS-Norm/PLDA-calibration hypothesis. Raw centroid-space
+  EER is 4.82%, and @0.75 it catches 95.4% of wrong assignments. The T9 sanity check
+  failed because it was validated against `not_single_speaker` flags (intra-segment
+  voice mixing), a failure mode centroid cosine cannot detect by construction.
+- **Thresholds are measured, not borrowed**: hard trial set of 217 recordings /
+  852 recording-speakers / 87,733 genuine + 263,273 same-recording impostor pairs,
+  built with zero human annotation from legacy `_segments.jsonl` sidecars. Hard EER
+  5.12% @ 0.468; purity-biased point **0.55** (FRR 10.0%, FAR 1.19%).
+- **Owner decisions 2026-07-25**: full re-cluster (every `speaker_id` changes) ·
+  purity-biased operating point · cross-source global stage 2 · `centroid_cosine`
+  stays **audit-only, no gate** · backfill recording linkage · import sidecar
+  `speaker_tag` where free, do **not** re-run diarization for the rest.
+- **Blocks nothing upstream**, but canto-tts must re-consume the manifest in full
+  afterwards — new and old `speaker_id`/`ref_audio` cannot be mixed.
+- **Next action**: Phase 1 (recording linkage: `segments.recording_key`, `raw_id`
+  backfill, new `segment_turns` table + `speaker.turns` node). Pilot on `rthk` only
+  and report the §6 validation table before going corpus-wide.
 
 ---
 
