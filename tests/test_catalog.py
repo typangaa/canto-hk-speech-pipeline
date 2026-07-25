@@ -329,8 +329,17 @@ def test_manifest_build_matches_expected_corpus_totals(catalog_conn):
     # 1,328.6h -> 1,680.2h -> 1,689.0h. See DECISIONS.md 2026-07-24 and pending_task.md
     # T33/T34/T35. Re-verified via a fresh `manifest.export` run per this docstring's
     # own update policy above.
+    # BASELINE_SPEAKERS jumped 2026-07-25 (T9 follow-up / speaker_id source switch,
+    # docs/REF_AUDIO_SPEAKER_ID_HANDOFF.md): manifest.build's speaker_id now comes from
+    # the corpus-wide `speakers` cluster table (100% segment coverage since T9's full
+    # speaker.cluster recompute) instead of the legacy `segments.speaker_id` P0-import
+    # column (only 455,299/1,241,586 segments had a value; the rest fell back to
+    # `{source}_unk`, one giant non-speaker bucket per source that undercounted true
+    # speaker diversity). count/hours/tier distribution are unaffected -- this is a
+    # pure speaker_id-source change, re-verified via a fresh manifest.build run per this
+    # docstring's own update policy above (8718 -> 11419).
     BASELINE_COUNT = 746474
-    BASELINE_SPEAKERS = 8718
+    BASELINE_SPEAKERS = 11419
     BASELINE_GOLD = 197
     BASELINE_AUTO_GOLD = 369819
     BASELINE_SILVER = 257926

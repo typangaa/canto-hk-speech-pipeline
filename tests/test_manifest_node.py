@@ -8,6 +8,7 @@ from pipeline.nodes.manifest import (
     INCLUDED_TIERS,
     QUALITY_TIER_PRECEDENCE,
     TIER_PRECEDENCE,
+    _assign_ref_audio,
     _export_tag,
     _quality_tiers_at_or_above,
     _stratified_split_new_entries,
@@ -78,6 +79,64 @@ def test_build_entry_none_gender_style_default_unknown_formal():
 def test_build_entry_missing_created_at_falls_back_to_today():
     entry = build_entry(_row(created_at=None), [])
     assert entry["created_at"]  # non-empty ISO-ish string
+
+
+# ---------------------------------------------------------------------------
+# ref_audio -- _assign_ref_audio() additive field (2026-07-25)
+# ---------------------------------------------------------------------------
+
+def _ref_entry(seg_id, speaker_id, source="youtube", audio_path=None):
+    return {
+        "id": seg_id,
+        "speaker_id": speaker_id,
+        "source": source,
+        "audio_path": audio_path or f"/mnt/Drive2/canto/segments/{source}/{seg_id}.flac",
+    }
+
+
+def test_assign_ref_audio_pairs_two_same_speaker_entries():
+    a = _ref_entry("seg001", "youtube_001")
+    b = _ref_entry("seg002", "youtube_001")
+    entries = [a, b]
+    _assign_ref_audio(entries)
+    assert a["ref_audio"] == b["audio_path"]
+    assert b["ref_audio"] == a["audio_path"]
+
+
+def test_assign_ref_audio_rings_three_same_speaker_entries():
+    a = _ref_entry("seg001", "youtube_001")
+    b = _ref_entry("seg002", "youtube_001")
+    c = _ref_entry("seg003", "youtube_001")
+    entries = [c, a, b]  # deliberately out of id order
+    _assign_ref_audio(entries)
+    assert a["ref_audio"] == b["audio_path"]
+    assert b["ref_audio"] == c["audio_path"]
+    assert c["ref_audio"] == a["audio_path"]
+
+
+def test_assign_ref_audio_singleton_cluster_omits_field():
+    a = _ref_entry("seg001", "youtube_001")
+    entries = [a]
+    _assign_ref_audio(entries)
+    assert "ref_audio" not in a
+
+
+def test_assign_ref_audio_skips_unk_fallback_bucket():
+    a = _ref_entry("seg001", "youtube_unk")
+    b = _ref_entry("seg002", "youtube_unk")
+    entries = [a, b]
+    _assign_ref_audio(entries)
+    assert "ref_audio" not in a
+    assert "ref_audio" not in b
+
+
+def test_assign_ref_audio_does_not_cross_pair_different_speakers():
+    a = _ref_entry("seg001", "youtube_001")
+    b = _ref_entry("seg002", "youtube_002")
+    entries = [a, b]
+    _assign_ref_audio(entries)
+    assert "ref_audio" not in a
+    assert "ref_audio" not in b
 
 
 # ---------------------------------------------------------------------------

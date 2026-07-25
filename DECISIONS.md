@@ -2132,3 +2132,86 @@ once clustered and stores the audit fields without excluding). Tests:
 a real, corpus-wide-computed signal sitting in the catalog for future use (recalibration,
 QA-priority sampling, or a differently-designed purity check) without having gated
 anything on an unvalidated threshold.
+
+## 2026-07-25 — manifest.build: speaker_id source switched to `speakers` cluster table + `ref_audio` field added
+
+**Trigger**: canto-tts side (separate repo, read-only from here) sent a "handoff spec"
+proposal document requesting one of three normalization options for TTS reference-audio
+pairing: (a) guarantee the `.embed.npy` sidecar file as a stable contract, (b) add a
+`speaker_conf` manifest field, or (c) emit `ref_audio` directly in the manifest — their
+workaround (self-computed ECAPA embedding + own pairing logic against the sidecar files)
+was flagged as fragile and duplicative of pipeline-side speaker metadata that should be
+better positioned to do the pairing.
+
+**Investigation found the real root cause, not covered by any of the three options as
+literally proposed**: `manifest.build`'s `MANIFEST_DISCOVER_SQL` was still reading
+`segments.speaker_id` — a legacy column only ever populated by the one-time P0 import
+(455,299/1,241,586 segments). Everything else fell back to `f"{source}_unk"`, a **40.9%**
+fallback rate in the live manifest at investigation time (746,474 entries). Meanwhile the
+corpus-wide `speakers` cluster table (`speaker.cluster` output) had reached **100%
+coverage across all 3 sources** as of T9's full recompute earlier the same day (previously
+only rthk was fully covered — the reason `manifest.build`'s docstring had deliberately
+skipped joining it, per the P3 S3-era note it carried). The docstring's premise was simply
+stale; nothing structural blocked the join anymore.
+
+Also found: the `.embed.npy` sidecar dependency canto-tts wanted "guaranteed" (option (a))
+is demonstrably the least robust of the three options available — `speaker_embeddings.
+embedding` already stores the full 192-dim vector natively in DuckDB, and the sidecar path
+has a known fragility history (2026-07-04 §7.3 deleted the entire 569GB `filtered/` tree
+where old sidecars lived; `speaker.py`'s `discover_stale_embed()`/`verify_existing` exists
+specifically to repair stale `embedding_ref` values; 24 rows are `read_failed`
+provenance). Formalizing a contract around it would protect something already less
+reliable than the DB-native alternative.
+
+Also found: the exact `ref_audio` pairing logic (option (c)) already existed —
+`pipeline/nodes/calibrate.py::speaker_ref_segment()` (2026-07-23, built for the calibrate
+UI's speaker cross-check feature) picks another same-`speaker_id` segment. Cluster-size
+distribution (14,330 distinct speakers): only 114 (0.8%) are singletons with no pairing
+candidate; the rest have ≥1 other member.
+
+**Decision (owner confirmed via AskUserQuestion, 3 questions)**:
+1. Scope: write the investigation doc AND implement, not just document (root cause was
+   concrete and cheap to fix once identified).
+2. `speaker_id`: **replace** the legacy source directly (not additive) — the `_unk` rate
+   itself was the real defect worth fixing, not preserving. This is a **breaking change**:
+   every segment's `speaker_id` string value changes, not just previously-`_unk` ones,
+   since the entire source column swapped. canto-tts must not hard-code specific
+   `speaker_id` values; group only within a single export.
+3. `ref_audio` content: another segment's `audio_path` (not the embedding vector) — lets
+   canto-tts drop its own sidecar-embedding workaround entirely if desired, and keeps
+   manifest.jsonl from bloating with 192-dim vectors per row.
+4. Not adopted: option (a) (sidecar contract — see fragility finding above); a separate
+   `speaker_conf` field (option (b) — not requested once `_unk` dropped to ~0%, and
+   `speaker_id.endswith("_unk")` is itself sufficient confidence signal for the ~24
+   remaining segments where clustering never ran).
+
+**Changed**:
+- `pipeline/nodes/manifest.py`: `MANIFEST_DISCOVER_SQL` gained `LEFT JOIN speakers sp ON
+  s.id = sp.id`, `speaker_id` column switched from `s.speaker_id` to `sp.speaker_id`
+  (same `... or f"{source}_unk"` fallback). New `_assign_ref_audio(entries)`: deterministic
+  ring-pairs each real speaker's manifest-eligible members (sorted by id) with each
+  other's `audio_path`, called from `build_manifest()` after the row build. No new SQL
+  join needed for `ref_audio` — every manifest-eligible segment is already duration-valid
+  (3–20s), so no extra filtering condition was needed to reuse `speaker_ref_segment()`'s
+  duration cut.
+- `docs/MANIFEST_SCHEMA.md`: `speaker_id` field reference rewritten (source, format,
+  explicit non-stability-across-re-export warning); new `ref_audio` field reference.
+- `docs/REF_AUDIO_SPEAKER_ID_HANDOFF.md` (new): full investigation write-up, mirroring
+  canto-tts's `PAUSE_SHORT_EFFICACY_HANDOFF.md` format, for their side to read.
+- `tests/test_manifest_node.py`: 5 new `_assign_ref_audio()` tests (pairing, 3-way ring,
+  singleton omission, `_unk`-bucket skip, no cross-speaker pairing).
+- `tests/test_catalog.py`: `test_manifest_build_matches_expected_corpus_totals`'s
+  `BASELINE_SPEAKERS` updated 8718 → 11419 (re-verified via a fresh `manifest.build` run;
+  count/hours/tier-distribution baselines unchanged — this was purely a speaker_id-source
+  effect). Full suite: 545 passed.
+
+**Result** (full corpus, `manifest.export` + `report.build` re-run, `pipe catalog verify`):
+- `_unk` speaker_id rate: 40.9% → **0.003%** (24/746,474 — all pre-existing
+  `speaker_embeddings.read_failed` rows with no `speakers` row to join).
+- `n_speakers`: 8,718 → 11,419.
+- `ref_audio` coverage: 99.71% (744,309/746,474; the gap is the 114 singleton clusters +
+  the 24 `_unk` rows).
+- `count`/`total_hours`/tier distribution: unchanged (746,474 / 1689.0h / same gold-auto_gold-
+  silver-bronze split) — this was purely a speaker_id-source change, no eligibility impact.
+- `pipe catalog verify`: 17/17 PASS. `report.build`: 10/10 acceptance criteria PASS,
+  overall READY (unaffected — n_speakers criterion only requires ≥100).

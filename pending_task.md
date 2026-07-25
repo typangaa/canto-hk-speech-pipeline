@@ -320,6 +320,28 @@ the prior 2026-07-17 update; see Done section for what actually landed and when.
   investigating whether exact (non-approximate) clustering gives a cleaner cosine signal
   than the sample-then-assign path every source in this corpus currently uses.
 
+### T38. manifest.build: speaker_id source switched to `speakers` cluster table + `ref_audio` field — done 2026-07-25
+- **What**: canto-tts (sibling repo) sent a normalization proposal asking for one of (a)
+  guarantee `.embed.npy` sidecar as a stable contract, (b) add `speaker_conf` field, or
+  (c) emit `ref_audio` directly — their own ECAPA-embedding-based reference-audio pairing
+  was flagged as fragile/duplicative. Investigation found the real root cause:
+  `manifest.build` was still reading the legacy `segments.speaker_id` column (P0-import
+  only, 40.9% `_unk` fallback) instead of the corpus-wide `speakers` cluster table, which
+  reached 100% coverage across all 3 sources as of T9's full recompute the same day.
+- **Decision**: replace the speaker_id source directly (breaking change to every segment's
+  speaker_id string — do not hard-code values downstream); emit `ref_audio` as another
+  same-speaker segment's `audio_path` via a new deterministic ring-pairing post-step
+  (`_assign_ref_audio()`); did NOT adopt the sidecar-contract option (a) — found it's
+  already less robust than the DB-native `speaker_embeddings.embedding` column that
+  already exists. Full investigation + rationale in `docs/REF_AUDIO_SPEAKER_ID_HANDOFF.md`.
+- **Result** (full corpus re-export + verify): `_unk` rate 40.9% → 0.003%, n_speakers
+  8,718 → 11,419, `ref_audio` covers 99.71% of entries. count/hours/tier distribution
+  unchanged. `pipe catalog verify` 17/17 PASS, `report.build` 10/10 criteria PASS
+  (READY), full pytest 545/545 (1 baseline constant updated:
+  `test_manifest_build_matches_expected_corpus_totals`'s `BASELINE_SPEAKERS`).
+- **Depends on**: T9's corpus-wide `speaker.cluster` recompute (same day) — this was the
+  gap-closer that made the switch safe.
+
 ### T37. Remove `text_verified` as an Acceptance Criteria gate — done 2026-07-24
 - **What**: owner asked directly to remove the `text_verified = 0.0% (require 100%)` row
   from the Acceptance Criteria and update documentation accordingly. This formalizes what

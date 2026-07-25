@@ -35,13 +35,17 @@
   "english_ratio":  0.02,
   "created_at":     "2026-06-09",
   "text_pause":     "心臟病中風<pause-short>這些常見的心腦血管疾病",
-  "punct_audit":    {"n_punct": 1, "n_no_pause": 0, "n_short": 1, "n_long": 0}
+  "punct_audit":    {"n_punct": 1, "n_no_pause": 0, "n_short": 1, "n_long": 0},
+  "ref_audio":      "/mnt/Drive3/canto/segments/rthk_20230410_canto_science_seg00012.flac"
 }
 ```
 
 `text_pause`/`punct_audit` are ADDITIVE and OPTIONAL — present only for gold/auto_gold-tier
 segments that have a `pause_plan` row (docs/PAUSE_TOKEN_PUNCTUATION_PLAN.md P0–P3); omitted
 entirely for silver/bronze. See their own Field Reference entries below.
+
+`ref_audio` is ADDITIVE and OPTIONAL — present for ~99.7% of entries (added 2026-07-25,
+docs/REF_AUDIO_SPEAKER_ID_HANDOFF.md). See its own Field Reference entry below.
 
 ---
 
@@ -302,13 +306,50 @@ transient 16 kHz copy for the tools).
 
 ### `speaker_id` — string, required
 
-Estimated speaker identity from clustering.
+Estimated speaker identity from cross-file agglomerative clustering
+(`speaker.cluster` / `pipeline/nodes/speaker.py`, joined from the `speakers` table).
 
-**Format**: `{source}_{cluster_id:03d}` — e.g., `rthk_001`, `youtube_045`, `podcast_012`
+**Format**: `{source}_{cluster_id}` — e.g., `rthk_1`, `youtube_184`, `podcast_481` (not
+zero-padded).
+
+**⚠️ Not stable across a manifest re-export that follows a corpus-wide `speaker.cluster`
+recompute** — cluster IDs are an artifact of that run's agglomerative clustering, not a
+persistent per-person identity; a given segment's `speaker_id` string can differ between
+two exports even though the segment itself never changed. Do not hard-code specific
+`speaker_id` values into training code; group by the value *within* a single export instead.
+(Source switched 2026-07-25 from a legacy per-source-import column to the corpus-wide
+`speakers` cluster table — see `docs/REF_AUDIO_SPEAKER_ID_HANDOFF.md` — this was itself a
+one-time breaking change to every segment's `speaker_id` value.)
 
 **Note**: Speaker IDs are per-source (cluster IDs are not globally deduplicated across sources). A future merge step may assign global IDs, but that requires cross-source speaker matching — document in DECISIONS.md if implemented.
 
-**Fallback**: If speaker clustering fails, use `{source}_unk` for all segments from that source. This is not ideal but does not corrupt training.
+**Fallback**: If a segment has no `speakers` row (clustering failed for it, e.g. its
+embedding read failed — ~0.003% of the corpus), use `{source}_unk`. This is not ideal but
+does not corrupt training. `ref_audio` (below) is never set for `_unk` entries, since it is
+not a real speaker cluster.
+
+---
+
+### `ref_audio` — string, optional (added 2026-07-25)
+
+Absolute path to **another** manifest-eligible segment sharing this entry's real
+(non-`_unk`) `speaker_id` — for TTS reference-audio / speaker-conditioning consumers that
+need a second same-speaker clip without doing their own embedding-based pairing.
+
+**Format**: same path constraints as `audio_path` (3-way shard root, 48 kHz master).
+
+**Pairing**: deterministic ring over each speaker's manifest-eligible members, sorted by
+`id` (each entry points to the next; the last wraps to the first) — reproducible across
+re-exports of an unchanged corpus, no randomness involved.
+
+**Omitted (never null) when**:
+- `speaker_id` is the `{source}_unk` fallback (not a real cluster — pairing within it
+  would pair unrelated speakers together), or
+- the speaker's cluster has exactly one manifest-eligible member (no other clip exists).
+
+Roughly 0.3% of entries omit this field (singleton clusters + the `_unk` bucket combined).
+See `docs/REF_AUDIO_SPEAKER_ID_HANDOFF.md` for the investigation and rationale behind this
+field replacing the `.embed.npy`-sidecar-based pairing approach.
 
 ---
 

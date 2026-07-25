@@ -23,18 +23,26 @@ already resolves to one of 'gold'/'silver'/'excluded', so `tier IN ('gold','silv
 correctly includes both legacy and freshly-tiered rows and excludes tier.assign's
 'excluded' sentinel.
 
-Deliberately NOT joining the `speakers` table for speaker_id/gender
+speaker_id now sourced from `speakers` (switched 2026-07-25, see
+docs/REF_AUDIO_SPEAKER_ID_HANDOFF.md)
 --------------------------------------------------------------------
-`speakers` (pipeline/nodes/speaker.py's speaker.cluster output) currently only covers the
-`rthk` source (a P3 S3 gate test, not a full-corpus run -- see
-docs/REARCHITECTURE_IMPLEMENTATION_PLAN.md §8 P3 S3 write-up). Using it here would silently
-overwrite rthk's speaker_id with fresher (but different, ARI=0.82 vs legacy per that
-write-up) cluster assignments while leaving every other source on the legacy value -- an
-inconsistent, surprising partial change that would also blow up the P4 gate's "diff shows
-only expected differences" requirement. `segments.speaker_id`/`segments.gender` (the plain
-columns, populated by the P0 import for all 455,299 legacy rows) are used instead, matching
-the CURRENT manifest.jsonl exactly. Switching manifest.build to consume `speakers` is a
-reasonable future follow-up once ALL sources have a full speaker.cluster run, not before.
+Historically this join was deliberately skipped: `speakers` (pipeline/nodes/speaker.py's
+speaker.cluster output) used to only cover the `rthk` source (a P3 S3 gate test, not a
+full-corpus run), so using it here would have silently overwritten rthk's speaker_id with
+fresher (but different, ARI=0.82 vs legacy) cluster assignments while leaving every other
+source on the legacy `segments.speaker_id` value -- an inconsistent partial change. T9's
+corpus-wide `speaker.cluster` recompute (2026-07-25) closed that gap: `speakers` now covers
+100% of segments across all 3 sources (1,241,586 rows). `segments.speaker_id` (the legacy
+P0-import column) only ever had values for the 455,299 legacy-imported rows -- everything
+else fell back to `f"{source}_unk"`, a 40.9% fallback rate in the live manifest at
+investigation time. `MANIFEST_DISCOVER_SQL` now LEFT JOINs `speakers` and uses
+`sp.speaker_id` (same `... or f"{source}_unk"` fallback in build_entry(), now only hit for
+segments whose embedding failed outright, ~24 corpus-wide). This is a BREAKING change to
+existing `speaker_id` values (owner-approved, not a compatible extension) -- a segment's
+`speaker_id` string in a fresh export will generally differ from a pre-2026-07-25 export,
+even though the segment itself didn't move. `segments.gender` is left untouched (`speakers.
+gender` is always `'unknown'` -- clustering never populates it -- so there is no gender
+signal to gain by switching).
 
 Text source
 -----------
@@ -66,6 +74,20 @@ them in glob-then-by-speaker order, an unreconstructable and non-meaningful orde
 is a deliberate, documented formatting change: split MEMBERSHIP is preserved 1:1, but line
 ORDER within each split file is not byte-identical to a pre-P4 export. `docs/MANIFEST_SCHEMA.md`
 does not require any particular line order, only correct membership/no-speaker-leakage.
+
+`ref_audio` field (added 2026-07-25, docs/REF_AUDIO_SPEAKER_ID_HANDOFF.md)
+-----------------------------------------------------------------------
+Additive: another manifest-eligible segment's `audio_path` sharing the same real
+(non-`_unk`) `speaker_id`, for TTS reference-audio conditioning -- replaces canto-tts's
+prior `.embed.npy`-sidecar-based own workaround (fragile: sidecars have a known history of
+going stale, see `speaker.py`'s `discover_stale_embed()`/`verify_existing` repair pass and
+the 2026-07-04 569GB `filtered/` tree deletion). Computed by `_assign_ref_audio()` as a
+deterministic ring pairing over each speaker's manifest-eligible members (sorted by id,
+each entry points to the next, last wraps to first) -- no extra SQL join, since every
+candidate is already duration-filtered (3-20s, Hard Constraint 5) by manifest eligibility
+itself. Omitted (never null) for the `_unk` fallback bucket (not a real cluster -- pairing
+within it would cross-pair unrelated speakers) and for singleton clusters (no other clip to
+offer) -- same "omit unreliable, never null" convention as the P3 pause fields below.
 
 P3 pause-token fields (docs/PAUSE_TOKEN_PUNCTUATION_PLAN.md P3)
 -----------------------------------------------------------------
@@ -175,7 +197,7 @@ def _quality_tiers_at_or_above(min_quality_tier: str) -> tuple[str, ...]:
 MANIFEST_DISCOVER_SQL = """
     SELECT
         s.id, s.audio_path, s.source, s.source_url, s.program, s.domain,
-        s.duration_sec, s.sample_rate, s.speaker_id, s.gender, s.style, s.created_at,
+        s.duration_sec, s.sample_rate, sp.speaker_id, s.gender, s.style, s.created_at,
         a.best_text, a.text_verified, a.agreement,
         g.jyutping, g.jyutping_cs,
         f.snr_db, f.dnsmos, f.english_ratio,
@@ -186,6 +208,7 @@ MANIFEST_DISCOVER_SQL = """
     JOIN g2p g ON s.id = g.id
     JOIN filters f ON s.id = f.id
     JOIN tiers t ON s.id = t.id
+    LEFT JOIN speakers sp ON s.id = sp.id
     LEFT JOIN quality_tiers qt ON s.id = qt.id
     LEFT JOIN pause_plan pp ON s.id = pp.id AND pp.provenance = 'pause_plan'
     WHERE
@@ -332,6 +355,24 @@ def build_entry(row: tuple, asr_candidates: list[dict]) -> dict:
     return entry
 
 
+def _assign_ref_audio(entries: list[dict]) -> None:
+    """Additive post-build step (2026-07-25, docs/REF_AUDIO_SPEAKER_ID_HANDOFF.md): sets
+    entry["ref_audio"] to another manifest-eligible same-speaker entry's audio_path.
+    Mutates `entries` in place. See module docstring's "`ref_audio` field" section."""
+    by_speaker: dict[str, list[dict]] = defaultdict(list)
+    for e in entries:
+        if e["speaker_id"] == f"{e['source']}_unk":
+            continue
+        by_speaker[e["speaker_id"]].append(e)
+
+    for members in by_speaker.values():
+        if len(members) < 2:
+            continue
+        members.sort(key=lambda e: e["id"])
+        for i, e in enumerate(members):
+            e["ref_audio"] = members[(i + 1) % len(members)]["audio_path"]
+
+
 def discover(
     conn,
     min_agreement: float | None = None,
@@ -370,7 +411,9 @@ def build_manifest(
     """Runs the full catalog join and returns every eligible manifest entry, sorted by id."""
     rows = discover(conn, min_agreement, min_tier, code_switch, min_quality_tier)
     candidates_by_id = _fetch_asr_candidates_by_id(conn)
-    return [build_entry(row, candidates_by_id.get(row[0], [])) for row in rows]
+    entries = [build_entry(row, candidates_by_id.get(row[0], [])) for row in rows]
+    _assign_ref_audio(entries)
+    return entries
 
 
 def run_manifest_build(
