@@ -146,6 +146,16 @@ MANDARIN_AUDIO_PROB_MIN = 0.8
 # the same day, keeping the automated-gate and human-review taxonomies aligned.
 NON_CANTONESE_AUDIO_PROB_MIN = 0.8
 
+# T9 (added 2026-07-25): literature-standard cosine-to-cluster-centroid floor, computed
+# from speakers.centroid_cosine (pipeline/nodes/speaker.py's cluster_embeddings()) but
+# NOT currently wired into decide_row()'s pass/fail cascade -- a pre-rollout sanity check
+# against T1's ground truth (17 not_single_speaker-flagged, 198 verified) found 0.75
+# fails to separate the two populations for this pipeline's embedding/clustering setup
+# (catch rate 4/17 = 23.5%, false-exclude rate 12/198 = 6.1% on known-good segments).
+# Kept as a named constant (not deleted) so a future recalibration against a larger T1
+# ground-truth sample has a documented starting point. See DECISIONS.md 2026-07-25.
+SPEAKER_CENTROID_COSINE_MIN = 0.75
+
 CANTONESE_CHARS = set("係冇佢呢嗰嚟咁嘅囉喎啩咋啦啲喺唔咗嘢搵睇啱攞唞攰𠻹諗㗎喇乜哋俾俾瞓掟喐踎揸揼黐搣𠮶叻咪咩噏嘥嚿搲氹")
 
 # Only characters exclusive to simplified Chinese — never appear in traditional/Cantonese text.
@@ -755,16 +765,19 @@ DECIDE_DISCOVER_SQL = """
            ft.detected_language, ft.language_confidence,
            fa.pass, fa.fail_reason, fa.snr_db, fa.dnsmos_sig, fa.dnsmos_ovrl,
            ft.asr_model_count, ll.lang, ll.cmn_prob, ll.lang_prob,
-           (ll.id IS NOT NULL) AS lang_label_present
+           (ll.id IS NOT NULL) AS lang_label_present,
+           sp.centroid_cosine, (sp.id IS NOT NULL) AS speaker_present
     FROM filters_text ft
     LEFT JOIN filters_acoustic fa ON ft.id = fa.id
     LEFT JOIN labels_lang ll ON ft.id = ll.id
+    LEFT JOIN speakers sp ON ft.id = sp.id
     LEFT JOIN filters f ON ft.id = f.id AND f.provenance = 'filter_decide'
     WHERE (ft.pass = FALSE OR fa.id IS NOT NULL)
       AND (
         f.id IS NULL
         OR f.text_model_count IS DISTINCT FROM ft.asr_model_count
         OR (COALESCE(f.lang_label_checked, FALSE) = FALSE AND ll.id IS NOT NULL)
+        OR (COALESCE(f.speaker_checked, FALSE) = FALSE AND sp.id IS NOT NULL)
       )
 """
 
@@ -782,21 +795,31 @@ def decide_row(
     audio_lang: str | None = None, audio_cmn_prob: float | None = None,
     audio_lang_prob: float | None = None,
     lang_label_present: bool = False,
+    centroid_cosine: float | None = None,
+    speaker_present: bool = False,
 ) -> dict:
-    """Merges filters_text + filters_acoustic + labels_lang into the final
+    """Merges filters_text + filters_acoustic + labels_lang + speakers into the final
     pass/fail_reason. Gate order: text gates first (matches scripts/06_filter.py's
     cascading gate order), then acoustic, then the audio-based language gates layered on
     top of labels_lang (T20's Mandarin gate, then T22's English/other-language gate) —
     these run last, after a segment has already cleared every other gate, since they're
-    independent trust signals rather than replacements for mandarin_ratio()/
-    english_ratio()'s text-based gates above. ac_pass is None only if
-    filter.acoustic hasn't run yet, which discover_decide() already excludes for
-    text_pass=True rows, so the "acoustic_pending" branch is a defensive guard,
-    not an expected path. lang_label_present (whether labels_lang had a row for
-    this id at decide time) is always stored regardless of pass/fail, so
-    discover_decide() can re-trigger a re-decide once label.suite — an
-    independent, asynchronous node — lands a label for a segment already decided
-    without one."""
+    independent trust signals rather than replacements for the gates above them. ac_pass
+    is None only if filter.acoustic hasn't run yet, which discover_decide() already
+    excludes for text_pass=True rows, so the "acoustic_pending" branch is a defensive
+    guard, not an expected path. lang_label_present/speaker_present (whether labels_lang /
+    speakers had a row for this id at decide time) are always stored regardless of
+    pass/fail, so discover_decide() can re-trigger a re-decide once label.suite or
+    speaker.cluster — independent, asynchronous nodes — land a value for a segment
+    already decided without one.
+
+    T9 (2026-07-25): centroid_cosine/speaker_present are computed and stored for every
+    row (audit/future use) but do NOT gate pass/fail here. A pre-rollout sanity check
+    against T1's ground truth (17 not_single_speaker-flagged, 198 verified) found the
+    literature-standard SPEAKER_CENTROID_COSINE_MIN=0.75 cut point does not separate the
+    two populations for this pipeline's embedding/clustering setup (only 4/17 known-bad
+    segments scored below it; 12/198 known-good segments incorrectly would have). Gating
+    deferred pending real calibration once T1 produces more ground truth — see
+    DECISIONS.md 2026-07-25."""
     if not text_pass:
         final_pass, reason = False, text_reason
     elif ac_pass is None:
@@ -831,6 +854,8 @@ def decide_row(
         "lang_label_checked": lang_label_present,
         "mandarin_audio_prob": audio_cmn_prob,
         "audio_lang_prob": audio_lang_prob,
+        "speaker_checked": speaker_present,
+        "centroid_cosine": centroid_cosine,
     }
 
 

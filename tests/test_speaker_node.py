@@ -11,6 +11,7 @@ from pipeline.nodes.speaker import (
     _load_npy,
     cluster_embeddings,
     discover_stale_embed,
+    run_speaker_cluster,
     run_speaker_embed,
 )
 
@@ -21,8 +22,9 @@ from pipeline.nodes.speaker import (
 
 def test_cluster_embeddings_single_point():
     emb = np.array([[1.0, 0.0, 0.0]])
-    labels = cluster_embeddings(emb, "test")
+    labels, cosines = cluster_embeddings(emb, "test")
     assert list(labels) == [0]
+    assert list(cosines) == [1.0]
 
 
 def test_cluster_embeddings_two_clear_clusters():
@@ -31,10 +33,25 @@ def test_cluster_embeddings_two_clear_clusters():
     a = np.array([1.0, 0.0, 0.0]) + rng.normal(scale=0.01, size=(5, 3))
     b = np.array([0.0, 1.0, 0.0]) + rng.normal(scale=0.01, size=(5, 3))
     emb = np.vstack([a, b])
-    labels = cluster_embeddings(emb, "test", threshold=0.25)
+    labels, cosines = cluster_embeddings(emb, "test", threshold=0.25)
     assert len(set(labels[:5])) == 1
     assert len(set(labels[5:])) == 1
     assert labels[0] != labels[5]
+    # Tight clusters -> every point sits close to its own centroid.
+    assert (cosines > 0.95).all()
+
+
+def test_cluster_embeddings_outlier_has_lower_cosine():
+    """A point still within the clustering threshold of its group, but
+    noticeably off-center, must score a measurably lower cosine than its
+    tightly-packed cluster-mates -- this is the core T9 signal."""
+    rng = np.random.default_rng(0)
+    tight = np.tile([1.0, 0.0, 0.0], (9, 1)) + rng.normal(scale=0.005, size=(9, 3))
+    outlier = np.array([[0.85, 0.4, 0.1]])  # same cluster (threshold=0.25), off-center
+    emb = np.vstack([tight, outlier])
+    labels, cosines = cluster_embeddings(emb, "test", threshold=0.25)
+    assert len(set(labels)) == 1  # confirm it's still one cluster
+    assert cosines[-1] < cosines[:9].min()
 
 
 def test_cluster_embeddings_scalable_sample_and_assign_path(monkeypatch):
@@ -46,17 +63,60 @@ def test_cluster_embeddings_scalable_sample_and_assign_path(monkeypatch):
     a = np.tile([1.0, 0.0, 0.0], (15, 1)) + rng.normal(scale=0.01, size=(15, 3))
     b = np.tile([0.0, 1.0, 0.0], (15, 1)) + rng.normal(scale=0.01, size=(15, 3))
     emb = np.vstack([a, b])  # 30 rows > 20 sample cap
-    labels = cluster_embeddings(emb, "test", threshold=0.25)
+    labels, cosines = cluster_embeddings(emb, "test", threshold=0.25)
     assert len(labels) == 30
     assert len(set(labels[:15])) == 1
     assert len(set(labels[15:])) == 1
     assert labels[0] != labels[15]
+    assert len(cosines) == 30
+    assert ((cosines >= -1.0) & (cosines <= 1.0)).all()
+    assert (cosines > 0.9).all()  # tight synthetic clusters
 
 
 def test_cluster_embeddings_returns_int_array():
     emb = np.eye(3)
-    labels = cluster_embeddings(emb, "test")
+    labels, cosines = cluster_embeddings(emb, "test")
     assert labels.dtype.kind in ("i", "u")
+    assert cosines.dtype.kind == "f"
+
+
+# ---------------------------------------------------------------------------
+# run_speaker_cluster() — writes centroid_cosine into speakers (T9, 2026-07-25)
+# ---------------------------------------------------------------------------
+
+def test_run_speaker_cluster_writes_centroid_cosine(scratch_conn):
+    conn = scratch_conn
+    rng = np.random.default_rng(0)
+    a = np.array([1.0, 0.0, 0.0]) + rng.normal(scale=0.01, size=(3, 3))
+    b = np.array([0.0, 1.0, 0.0]) + rng.normal(scale=0.01, size=(3, 3))
+    emb_3d = np.vstack([a, b])
+    # speaker_embeddings.embedding is FLOAT[192] (ECAPA-TDNN dimension) -- pad
+    # the synthetic 3-dim direction vectors into the first 3 components, zeros
+    # elsewhere; cosine/clustering math is unaffected by the trailing zeros.
+    emb = np.zeros((6, 192), dtype=np.float64)
+    emb[:, :3] = emb_3d
+    for i, vec in enumerate(emb):
+        seg_id = f"s{i}"
+        conn.execute(
+            "INSERT INTO segments (id, audio_path, source) VALUES (?, ?, 'podcast')",
+            [seg_id, f"/mnt/Drive3/canto/segments/podcast/{seg_id}.flac"],
+        )
+        conn.execute(
+            "INSERT INTO speaker_embeddings (id, source, embedding, provenance) "
+            "VALUES (?, 'podcast', ?, 'speaker_embed_node')",
+            [seg_id, vec.tolist()],
+        )
+
+    result = asyncio.run(run_speaker_cluster(conn=conn, threshold=0.25))
+    assert result["total_segments"] == 6
+
+    rows = conn.execute(
+        "SELECT id, centroid_cosine FROM speakers ORDER BY id"
+    ).fetchall()
+    assert len(rows) == 6
+    for _id, cosine in rows:
+        assert cosine is not None
+        assert -1.0 <= cosine <= 1.0
 
 
 # ---------------------------------------------------------------------------

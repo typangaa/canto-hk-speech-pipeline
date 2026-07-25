@@ -127,6 +127,17 @@ ALTER TABLE filters ADD COLUMN IF NOT EXISTS mandarin_audio_prob DOUBLE;
 -- column the way yue/cmn do) at filter.decide time, stored regardless of pass/fail. See
 -- filter.py's NON_CANTONESE_AUDIO_PROB_MIN and decide_row().
 ALTER TABLE filters ADD COLUMN IF NOT EXISTS audio_lang_prob DOUBLE;
+-- T9 (2026-07-25, owner-approved literature-standard threshold): mirrors
+-- lang_label_checked's late-arrival re-trigger pattern for speakers, an independently-timed
+-- table (speaker.cluster has no ordering guarantee relative to filter.decide -- a segment
+-- can pass filter.decide before it's ever clustered). speaker_checked records whether
+-- `speakers` had a row for this id at filter.decide time; discover_decide() re-triggers
+-- once a speaker.cluster row lands for a segment already decided without one.
+-- centroid_cosine is stored for audit alongside the speaker_purity fail_reason it can
+-- produce, same convention as mandarin_audio_prob/audio_lang_prob above. See
+-- filter.py's SPEAKER_CENTROID_COSINE_MIN and decide_row(), and DECISIONS.md 2026-07-25.
+ALTER TABLE filters ADD COLUMN IF NOT EXISTS speaker_checked BOOLEAN;
+ALTER TABLE filters ADD COLUMN IF NOT EXISTS centroid_cosine DOUBLE;
 
 -- P3 session 2 (pipeline/nodes/filter.py): filter.text's own raw output — gates that need
 -- only catalog columns + ASR text, no audio decode (sample_rate/duration/text-length/
@@ -485,6 +496,13 @@ CREATE TABLE IF NOT EXISTS speakers (
 ALTER TABLE speakers ADD COLUMN IF NOT EXISTS cluster_id INTEGER;
 ALTER TABLE speakers ADD COLUMN IF NOT EXISTS gender TEXT;
 ALTER TABLE speakers ADD COLUMN IF NOT EXISTS provenance TEXT;
+-- T9 (2026-07-25): per-segment cosine similarity to its own cluster centroid, computed
+-- uniformly for both the small-N exact AgglomerativeClustering path and the large-N
+-- sample-then-assign path in cluster_embeddings() (pipeline/nodes/speaker.py). NULL only
+-- for rows written before this column existed; a 1-point "cluster" gets cosine 1.0 (see
+-- cluster_embeddings() docstring). Threshold 0.75 (filter.py's SPEAKER_CENTROID_COSINE_MIN)
+-- is literature-standard, provisional pending T1 QA ground truth growth -- see DECISIONS.md.
+ALTER TABLE speakers ADD COLUMN IF NOT EXISTS centroid_cosine DOUBLE;
 
 -- Future: human-verified transcripts with verifier identity and timestamp.
 CREATE TABLE IF NOT EXISTS verified (

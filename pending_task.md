@@ -113,77 +113,7 @@ Source: round-2 post-execution review of `docs/archive/PIPELINE_REVIEW_2026-07-1
 
 ## 🟡 Tier 3 — engineering cleanup, schedule into P6
 
-### T9. Speaker-centroid cosine pruning (§5 external best-practice gap)
-- **What**: industry-standard practice (embedding + centroid cosine < 0.75 pruned) is
-  missing — `speaker.cluster` has no per-segment purity check, which directly affects
-  the "single-speaker segments 100%" acceptance criterion's real trustworthiness.
-- **How**: add a step after `speaker.cluster` (new node or built into clustering) that
-  computes each segment's cosine to its own speaker centroid; demote/exclude low-cosine
-  segments. Calibrate the threshold against T1's QA ground truth.
-- **Effort**: medium; **depends on T1** (need QA ground truth to set the threshold).
-- **2026-07-16 requirements discussion**: this actually requires a NEW QA signal, not
-  just T1's existing text-verification ground truth — `pipe calibrate serve` only lets a
-  human judge text correctness today, with no way to flag "this segment isn't actually
-  single-speaker" or "this segment is single-speaker but got clustered under the wrong
-  speaker_id" (two DIFFERENT failure modes: the first violates CLAUDE.md Hard Constraint
-  #5 and should always exclude; the second is a harmless metadata mislabel, audio is
-  fine). Advised the owner: keep Hard Constraint #5 as-is (it's foundational to what a
-  TTS training clip means, not worth relaxing), but the UI needs a dedicated
-  speaker-purity label — proposed either one non-exclusionary "Speaker issue" button, one
-  auto-excluding button (conflates the two failure modes), or two separate buttons (most
-  correct, more UI surface). **Owner wants to investigate further before deciding** —
-  parked, no UI change made this session. Revisit once the owner has a direction.
-- **Owner decision 2026-07-17**: two separate buttons (the "most correct" option above).
-  **UI built same session** — even though T9 proper (the actual cosine-pruning threshold
-  calibration) stays parked until T1 produces enough QA ground truth, the two buttons were
-  added now so the T1 review sessions already underway (owner is actively reviewing the
-  2,850-segment queue) start collecting this ground truth immediately instead of needing a
-  second review pass later:
-  - `pipeline/nodes/calibrate.py`: `NOT_SINGLE_SPEAKER_FLAG_REASON = "not_single_speaker"`
-    (submitted as `decision='rejected'` — a real audio defect, Hard Constraint #5
-    violation, excludes from the manifest, same mechanism as the existing Mandarin button)
-    and `WRONG_SPEAKER_ID_FLAG_REASON = "wrong_speaker_id"` (submitted as
-    `decision='flagged'` — harmless metadata mislabel, audio is fine, does NOT exclude,
-    does NOT touch `tiers`/`asr_agreement`). No `record_decision()` code changes needed —
-    both ride its existing generic `'rejected'`/`'flagged'` handling.
-  - `pipeline/tools/calibrate_server.py`: two new buttons ("Multi-speaker (N)" /
-    "Wrong speaker ID (W)") + matching keyboard shortcuts, styled like the existing
-    Mandarin button. `summary_stats()`'s `top_flag_reasons` leaderboard picks up both
-    automatically (already generic over any `flag_reason` string).
-  - 2 new tests in `tests/test_calibrate_node.py` (61/61 passing) verifying the exclude vs.
-    non-exclude behavior for each button; live-smoke-tested that `_build_app()` still
-    constructs and both button ids/flag reason strings are present in the served page.
-  - **Still not done**: the actual cosine-pruning threshold/node itself (T9 proper) —
-    stays parked on T1 ground truth as before. This was purely the data-collection
-    prerequisite.
-- **2026-07-23 gap found + fixed**: owner reported the "Wrong speaker ID" button had no
-  supporting info — a reviewer was pressing it on pure guesswork, since `next_pending()`/
-  `get_item()` never selected `speaker_id` at all (confirmed: neither query joined the
-  `speakers` table). Fixed: `pipeline/nodes/calibrate.py`'s `next_pending()`, `get_item()`,
-  and `pending_queue_rows()` now `LEFT JOIN speakers` and return `speaker_id` +
-  `speaker_seg_count` (cluster size, via correlated subquery); `calibrate_server.py`'s
-  `renderItem()` meta panel now shows `speaker: {id} ({n} segs)` / `speaker: unclustered`.
-  Cluster-size context lets a reviewer sanity-check plausibility (e.g. a 76-segment cluster
-  is far more likely a spurious mis-cluster than a 13,204-segment one).
-- **2026-07-23 follow-up — owner then noted cluster size still isn't enough, needs actual
-  audio to cross-check against**: added a same-speaker reference-clip player. New
-  `speaker_ref_segment(conn, speaker_id, exclude_ids)` in `pipeline/nodes/calibrate.py`
-  picks a random OTHER segment (>=3s, long enough to judge by ear) from the same
-  `speaker_id`. New endpoints `/api/speaker_ref` (metadata) and `/api/speaker_ref_audio`
-  (bytes, scoped to ids present in `speakers` — not an arbitrary-path server) in
-  `calibrate_server.py`. UI: "🔊 Play another clip from this speaker" button + a second
-  `<audio>` element next to the meta row, shown only when `speaker_id` is set; each click
-  excludes ids already played this item so repeated clicks cycle through the cluster
-  instead of repeating the same clip.
-  100/100 calibrate tests pass (5 new: cluster-size in next_pending, speaker_id null when
-  unclustered, speaker_ref_segment returns/excludes/none-for-unknown). Live-smoke-tested
-  end-to-end against the real catalog on a scratch port (8799): `/api/next` returns
-  `speaker_id`+`speaker_seg_count`, `/api/speaker_ref` returns a different same-cluster id,
-  `/api/speaker_ref_audio` streams real audio bytes (verified Content-Length/file size),
-  unknown speaker_id → `{"ref": null}`, missing param → 400.
-  **Requires a `calibrate serve` restart + browser hard-refresh to pick up** — the
-  long-running review process (PID 68180, started 2026-07-22 21:13, before both of these
-  fixes) is still serving the old code.
+(T9 — see Done section: mechanism built, gating deferred pending real calibration, 2026-07-25)
 
 ### T10. Content-hash linkage (§5 external best-practice gap)
 - **Owner decision 2026-07-16**: defer until canto-tts training actually starts consuming
@@ -363,6 +293,32 @@ the prior 2026-07-17 update; see Done section for what actually landed and when.
 ## Done
 
 > Entries dated 2026-07-16 and earlier rotated out to `DECISIONS.md` (2026-07-19 cleanup pass) to keep this file to the recent working window — same rotation `PROGRESS.md` uses. Full history is in `DECISIONS.md`, chronological, nothing lost.
+
+### T9. Speaker-centroid cosine pruning — mechanism built, gating deferred — done 2026-07-25
+- **What**: owner approved implementing at the literature-standard threshold (cosine <
+  0.75 pruned) now rather than waiting further on thin T1 ground truth, conditional on a
+  cheap pre-rollout sanity check against the existing (17 `not_single_speaker`-flagged,
+  198 `verified`) ground truth.
+- **Built**: `speakers.centroid_cosine` (per-segment cosine to its own cluster centroid,
+  computed uniformly for both `cluster_embeddings()` paths in `pipeline/nodes/speaker.py`)
+  + `filter.decide` plumbing (`filters.speaker_checked`/`centroid_cosine` audit columns,
+  `DECIDE_DISCOVER_SQL` LEFT JOIN `speakers` with the same late-arrival re-trigger pattern
+  as T20/T22's `lang_label_checked`).
+- **Sanity check FAILED**: after a corpus-wide `speaker.cluster` recompute (1,241,586
+  segments, 108s), 0.75 caught only 4/17 (23.5%) known-bad segments and would have
+  falsely excluded 12/198 (6.1%) known-good ones — the two populations don't separate at
+  that cut point for this embedding/clustering setup. Full numbers and a plausible
+  contributing-factor hypothesis (100% of the corpus goes through the large-N
+  sample-then-assign approximate clustering path) in DECISIONS.md 2026-07-25.
+- **Result**: gate NOT activated — `decide_row()`'s `speaker_purity` branch was reverted
+  (confirmed 0 segments excluded via it). `centroid_cosine` stays computed corpus-wide and
+  stored (informational/audit only) for a future real calibration once T1 grows. No impact
+  on manifest/report — corpus counts unchanged. 540/540 pytest passed, catalog verify
+  17/17 PASS.
+- **Next time this is revisited**: needs either (a) a substantially larger T1 ground-truth
+  sample to find a real separating threshold (current n=17 known-bad is too small), or (b)
+  investigating whether exact (non-approximate) clustering gives a cleaner cosine signal
+  than the sample-then-assign path every source in this corpus currently uses.
 
 ### T37. Remove `text_verified` as an Acceptance Criteria gate — done 2026-07-24
 - **What**: owner asked directly to remove the `text_verified = 0.0% (require 100%)` row

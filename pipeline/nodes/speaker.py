@@ -631,16 +631,45 @@ def discover_cluster(conn) -> list[str]:
     return [row[0] for row in conn.execute(CLUSTER_DISCOVER_SQL).fetchall()]
 
 
+def _centroid_cosines(emb_norm: np.ndarray, labels: np.ndarray) -> np.ndarray:
+    """Per-point cosine similarity to its own cluster's renormalized-mean centroid.
+
+    Runs as one uniform post-clustering step for BOTH cluster_embeddings() paths
+    (T9, 2026-07-25): the small-N exact agglomerative path has no built-in
+    centroids at all, and the large-N sample-then-assign path's internal
+    `block @ centroids.T` dot product is against the *sample* clusters' centroids
+    computed mid-algorithm, before every point was assigned -- recomputing here
+    over FINAL cluster membership keeps "cosine to cluster centroid" identically
+    defined between both paths instead of two divergent formulas. O(N) after an
+    O(K) centroid pass (K = number of clusters), cheap relative to clustering
+    itself. `emb_norm` must already be L2-normalized (cosine == dot product).
+    """
+    from sklearn.preprocessing import normalize
+
+    n = len(emb_norm)
+    cosines = np.empty(n, dtype=np.float64)
+    for c in np.unique(labels):
+        idx = labels == c
+        centroid = normalize(emb_norm[idx].mean(axis=0, keepdims=True))[0]
+        cosines[idx] = emb_norm[idx] @ centroid
+    return cosines
+
+
 def cluster_embeddings(
     embeddings: np.ndarray,
     source_prefix: str,
     threshold: float = 0.25,
-) -> np.ndarray:
+) -> tuple[np.ndarray, np.ndarray]:
     """Cluster by cosine distance.
 
     Exact agglomerative clustering for small N (<= _CLUSTER_SAMPLE_MAX);
     scalable sample-then-assign for large N (keeps memory bounded).
-    Returns an integer label array of shape (N,).
+    Returns (labels, centroid_cosine): labels is an integer array of shape
+    (N,); centroid_cosine (T9, 2026-07-25) is a float array of shape (N,), each
+    point's cosine similarity to its own cluster's centroid -- see
+    _centroid_cosines(). A 1-point "cluster" (n<2) gets cosine 1.0 (trivially
+    itself; avoids spuriously excluding degenerate tiny sources downstream via
+    filter.decide's speaker_purity gate).
 
     Ported verbatim from scripts/08_speaker_id.py:cluster_embeddings() to
     guarantee golden parity: same embeddings + same algorithm + same threshold
@@ -652,7 +681,7 @@ def cluster_embeddings(
     emb_norm = normalize(embeddings)
     n = len(emb_norm)
     if n < 2:
-        return np.zeros(n, dtype=int)
+        return np.zeros(n, dtype=int), np.ones(n, dtype=np.float64)
 
     def _agglom(x: np.ndarray) -> np.ndarray:
         return AgglomerativeClustering(
@@ -663,7 +692,8 @@ def cluster_embeddings(
         ).fit_predict(x)
 
     if n <= _CLUSTER_SAMPLE_MAX:
-        return _agglom(emb_norm)
+        labels = _agglom(emb_norm)
+        return labels, _centroid_cosines(emb_norm, labels)
 
     # --- Large source: sample -> cluster -> assign-to-nearest-centroid ------
     log.info(
@@ -689,7 +719,7 @@ def cluster_embeddings(
         block = emb_norm[start : start + BATCH]
         best = (block @ centroids.T).argmax(axis=1)
         labels[start : start + len(block)] = best  # contiguous 0..len(uniq)-1
-    return labels
+    return labels, _centroid_cosines(emb_norm, labels)
 
 
 def _load_npy(args: tuple[str, str]) -> tuple[str, str, np.ndarray | None]:
@@ -842,7 +872,7 @@ async def run_speaker_cluster(
         # source). Reverted -- run speaker.cluster and asr.transcribe as
         # separate solo `pipe run` invocations instead of pairing them under
         # `run-many`; see pending_task.md's T15 entry for the full story.
-        labels = cluster_embeddings(embeddings, source, threshold)
+        labels, cosines = cluster_embeddings(embeddings, source, threshold)
         n_clusters = int(len(set(labels.tolist())))
 
         log.info(f"{source}: {len(seg_ids)} segs -> {n_clusters} speakers")
@@ -857,9 +887,10 @@ async def run_speaker_cluster(
                 "cluster_id": int(cluster_id),
                 "embedding_ref": ref,
                 "gender": "unknown",
+                "centroid_cosine": float(cosine),  # T9, 2026-07-25
                 "provenance": "speaker_cluster",
             }
-            for seg_id, ref, cluster_id in zip(seg_ids, refs, labels)
+            for seg_id, ref, cluster_id, cosine in zip(seg_ids, refs, labels, cosines)
         ]
         # Write in chunks, not one upsert_rows()+record_batch() call for the
         # whole source (2026-07-15): record_batch() writes ONE task_runs row

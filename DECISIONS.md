@@ -2072,3 +2072,63 @@ PASS (single-speaker remains a design guarantee, not independently computed) —
 corpus is now **READY FOR TRAINING** per `DATASET_REPORT.md`. No catalog data changed;
 this was a documentation/report-logic-only change. Full `pytest` suite and
 `pipe catalog verify` re-run to confirm no regression.
+
+## 2026-07-25 — T9: speaker-centroid cosine mechanism built, gating deferred (sanity check failed)
+
+**Decision**: implemented `speakers.centroid_cosine` (per-segment cosine similarity to its
+own cluster centroid, computed uniformly for both `cluster_embeddings()` paths in
+`pipeline/nodes/speaker.py`) and wired the plumbing for a `filter.decide` gate
+(`filters.speaker_checked`/`centroid_cosine` audit columns, `DECIDE_DISCOVER_SQL` LEFT
+JOIN `speakers` with the same late-arrival re-trigger pattern as T20/T22's
+`lang_label_checked`). The gate itself (`fail_reason='speaker_purity'` at
+`SPEAKER_CENTROID_COSINE_MIN=0.75`, the literature-standard cut point) is **NOT active**
+— see rationale below.
+
+**Rationale for building now**: T9 (`pending_task.md`) was originally blocked on T1 QA
+ground truth to calibrate a threshold properly. Owner decided (this session) to implement
+at the literature-standard 0.75 value with acknowledged medium risk rather than wait
+further, on the condition that a cheap sanity check against the existing (thin) T1 ground
+truth ran before any corpus-wide gating went live.
+
+**Sanity check result — FAILED**: after a corpus-wide `speaker.cluster` recompute (all 3
+sources, 1,241,586 segments, 108s) populated `centroid_cosine` everywhere, checked 0.75
+against `calibration_review`'s ground truth:
+- 17 human-confirmed `not_single_speaker` (real multi-speaker/Hard-Constraint-#5-violating)
+  segments: only **4/17 (23.5%)** scored below 0.75 — the threshold would have let **76%**
+  of known-bad segments straight through.
+- 198 human-`verified` (confirmed-good) segments: **12/198 (6.1%)** scored below 0.75 —
+  the threshold would have wrongly excluded known-good data at that rate.
+- Verified-sample distribution: min 0.567, p10 0.796, median 0.884, max 0.992 — heavily
+  overlapping the known-bad range (0.695–0.934), no clean separating value visible in
+  either population.
+
+Plausible contributing factor (not confirmed, worth investigating before any future
+recalibration attempt): all 3 sources exceed `_CLUSTER_SAMPLE_MAX` (12,000), so 100% of
+the corpus goes through `cluster_embeddings()`'s large-N sample-then-assign approximate
+path rather than exact agglomerative clustering — a genuinely mis-clustered segment's
+cosine is measured against a large (79+ member), potentially diffuse final-cluster
+centroid, which may dilute the purity signal relative to what exact clustering would show.
+
+**Decision given the failed check**: do not activate the gate. Reverted `decide_row()`'s
+`speaker_purity` branch (kept `centroid_cosine`/`speaker_present` params and their output
+fields for audit — informational only, never affects `pass`/`fail_reason`). Kept
+`SPEAKER_CENTROID_COSINE_MIN` as a named, documented constant (not deleted) as a starting
+point for a future real calibration once T1 produces a larger ground-truth sample.
+`pending_task.md`'s T9 moved to Done as "mechanism built, gating deferred."
+
+**Changed**: `pipeline/catalog/schema.sql` (`speakers.centroid_cosine`,
+`filters.speaker_checked`/`centroid_cosine` — all additive, kept), `pipeline/nodes/speaker.py`
+(`cluster_embeddings()` now returns `(labels, cosines)`, new `_centroid_cosines()` helper,
+`run_speaker_cluster()` writes `centroid_cosine` — kept, corpus-wide recompute already run),
+`pipeline/nodes/filter.py` (`SPEAKER_CENTROID_COSINE_MIN` constant kept but inert,
+`decide_row()`'s `speaker_purity` branch removed, `DECIDE_DISCOVER_SQL`'s `speakers` LEFT
+JOIN + re-trigger kept — harmless, just means `filter.decide` picks up a `speakers` row
+once clustered and stores the audit fields without excluding). Tests:
+`tests/test_speaker_node.py`, `tests/test_filter_node.py` updated to match (540 passed).
+
+**Result**: zero segments excluded via `speaker_purity` (confirmed:
+`SELECT count(*) FROM filters WHERE fail_reason='speaker_purity'` → 0). No impact on
+`manifest.build`/`report.build` output — corpus counts unchanged. `centroid_cosine` is now
+a real, corpus-wide-computed signal sitting in the catalog for future use (recalibration,
+QA-priority sampling, or a differently-designed purity check) without having gated
+anything on an unvalidated threshold.

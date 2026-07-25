@@ -12,6 +12,7 @@ from pipeline.nodes.filter import (
     MIN_CJK_CHARS,
     MIN_DUR,
     NON_CANTONESE_AUDIO_PROB_MIN,
+    SPEAKER_CENTROID_COSINE_MIN,
     TARGET_SR,
     cjk_count,
     compute_snr,
@@ -504,6 +505,110 @@ def test_discover_decide_excludes_once_lang_label_checked_true(scratch_conn):
     conn.execute("INSERT INTO labels_lang (id, lang, cmn_prob) VALUES ('a', 'yue', 0.01)")
     conn.execute(
         "INSERT INTO filters (id, pass, provenance, text_model_count, lang_label_checked) "
+        "VALUES ('a', TRUE, 'filter_decide', 2, TRUE)"
+    )
+    assert discover_decide(conn) == []
+
+
+# ---------------------------------------------------------------------------
+# T9 (2026-07-25): speaker-centroid cosine, driven by speakers.centroid_cosine
+# (pipeline/nodes/speaker.py). Stored on every row for audit/future use, but
+# does NOT gate pass/fail -- a pre-rollout sanity check against T1's ground
+# truth found SPEAKER_CENTROID_COSINE_MIN=0.75 fails to separate confirmed-bad
+# from confirmed-good segments for this embedding/clustering setup (see
+# decide_row()'s docstring + DECISIONS.md 2026-07-25). Gating deferred.
+# ---------------------------------------------------------------------------
+
+def test_decide_row_low_centroid_cosine_does_not_gate():
+    """Gating is deferred (T9 sanity check failed) -- a low cosine must not
+    fail a segment that otherwise passes every earlier gate."""
+    row = decide_row(
+        "id17", True, None, 0.1, 0.05, "yue", 0.9,
+        True, None, 30.0, 3.5, 3.2,
+        centroid_cosine=SPEAKER_CENTROID_COSINE_MIN - 0.1, speaker_present=True,
+    )
+    assert row["pass"] is True
+    assert row["fail_reason"] is None
+    assert row["centroid_cosine"] == SPEAKER_CENTROID_COSINE_MIN - 0.1
+
+
+def test_decide_row_passes_high_centroid_cosine():
+    row = decide_row(
+        "id18", True, None, 0.1, 0.05, "yue", 0.9,
+        True, None, 30.0, 3.5, 3.2,
+        centroid_cosine=0.95, speaker_present=True,
+    )
+    assert row["pass"] is True
+    assert row["fail_reason"] is None
+
+
+def test_decide_row_passes_when_speaker_not_yet_clustered():
+    """speaker.cluster hasn't reached this segment yet -- must not fail closed."""
+    row = decide_row(
+        "id19", True, None, 0.1, 0.05, "yue", 0.9,
+        True, None, 30.0, 3.5, 3.2,
+    )
+    assert row["pass"] is True
+    assert row["speaker_checked"] is False
+    assert row["centroid_cosine"] is None
+
+
+def test_decide_row_stores_speaker_checked_true():
+    row = decide_row(
+        "id21", True, None, 0.1, 0.05, "yue", 0.9,
+        True, None, 30.0, 3.5, 3.2,
+        centroid_cosine=0.9, speaker_present=True,
+    )
+    assert row["speaker_checked"] is True
+
+
+def _seed_decide_inputs_with_speaker(conn, seg_id, *, has_speaker=False, cosine=0.9):
+    _seed_decide_inputs(conn, seg_id, decided=False)
+    if has_speaker:
+        conn.execute(
+            "INSERT INTO speakers (id, speaker_id, centroid_cosine) VALUES (?, ?, ?)",
+            [seg_id, f"{seg_id}_spk", cosine],
+        )
+
+
+def test_discover_decide_picks_up_segment_with_no_speaker_yet(scratch_conn):
+    conn = scratch_conn
+    _seed_decide_inputs_with_speaker(conn, "a", has_speaker=False)
+    rows = discover_decide(conn)
+    assert [r[0] for r in rows] == ["a"]
+
+
+def test_discover_decide_excludes_when_decided_and_no_speaker_landed(scratch_conn):
+    """Already decided, still no speakers row for this id -- must not
+    re-trigger every run just because the cluster is still missing."""
+    conn = scratch_conn
+    _seed_decide_inputs(conn, "a", text_model_count=2, decided=True, decided_model_count=2)
+    assert discover_decide(conn) == []
+
+
+def test_discover_decide_reevaluates_once_speaker_lands_after_decision(scratch_conn):
+    """filter.decide already decided this id without a speakers row
+    (speaker_checked left NULL/FALSE); speaker.cluster has since landed one --
+    must re-decide so the speaker_purity gate gets a chance to run."""
+    conn = scratch_conn
+    _seed_decide_inputs(conn, "a", text_model_count=2, decided=True, decided_model_count=2)
+    conn.execute(
+        "INSERT INTO speakers (id, speaker_id, centroid_cosine) VALUES ('a', 'a_spk', 0.5)"
+    )
+    rows = discover_decide(conn)
+    assert [r[0] for r in rows] == ["a"]
+
+
+def test_discover_decide_excludes_once_speaker_checked_true(scratch_conn):
+    """Once filter.decide has already accounted for an existing speakers row
+    (speaker_checked=TRUE), it must not re-trigger again on every run."""
+    conn = scratch_conn
+    _seed_decide_inputs(conn, "a", text_model_count=2)
+    conn.execute(
+        "INSERT INTO speakers (id, speaker_id, centroid_cosine) VALUES ('a', 'a_spk', 0.9)"
+    )
+    conn.execute(
+        "INSERT INTO filters (id, pass, provenance, text_model_count, speaker_checked) "
         "VALUES ('a', TRUE, 'filter_decide', 2, TRUE)"
     )
     assert discover_decide(conn) == []
