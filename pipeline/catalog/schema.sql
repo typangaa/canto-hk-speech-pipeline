@@ -138,6 +138,17 @@ ALTER TABLE filters ADD COLUMN IF NOT EXISTS audio_lang_prob DOUBLE;
 -- filter.py's SPEAKER_CENTROID_COSINE_MIN and decide_row(), and DECISIONS.md 2026-07-25.
 ALTER TABLE filters ADD COLUMN IF NOT EXISTS speaker_checked BOOLEAN;
 ALTER TABLE filters ADD COLUMN IF NOT EXISTS centroid_cosine DOUBLE;
+-- T43 (added 2026-07-26): the duplicate-audio gate. dupe_checked mirrors
+-- lang_label_checked/speaker_checked's late-arrival bookkeeping for labels_dupe
+-- (written by dedup.scan, which has no ordering guarantee relative to filter.decide);
+-- dupe_group_id is the audit column recording WHICH repeat group drove a
+-- fail_reason = 'duplicate_audio' exclusion, same convention as centroid_cosine /
+-- mandarin_audio_prob above. Unlike those two, the re-trigger here is SYMMETRIC --
+-- see filter.py's DECIDE_DISCOVER_SQL, which must also re-decide when a labels_dupe
+-- row DISAPPEARS (its group fell back below K) or when the representative flips to
+-- a different member, neither of which a one-way "did a row land yet" test catches.
+ALTER TABLE filters ADD COLUMN IF NOT EXISTS dupe_checked BOOLEAN;
+ALTER TABLE filters ADD COLUMN IF NOT EXISTS dupe_group_id TEXT;
 
 -- P3 session 2 (pipeline/nodes/filter.py): filter.text's own raw output — gates that need
 -- only catalog columns + ASR text, no audio decode (sample_rate/duration/text-length/
@@ -307,6 +318,24 @@ CREATE TABLE IF NOT EXISTS labels_music (
 -- sample for stereo-vs-dual-mono discrimination, feeding the LABEL_FRAMEWORK §11 /
 -- REARCHITECTURE_IMPLEMENTATION_PLAN §10 Q6 production-audio stereo feasibility report.
 -- Keyed by raw_id (raw_files.raw_id), not segment id — probes the source file, not clips.
+-- T43 (2026-07-26): dedup.scan output -- cross-RECORDING repeated-text groups whose
+-- members are also the same AUDIO (duration spread within DEDUP_MAX_DURATION_SPREAD).
+-- One row per member of a qualifying group ONLY; segments in no group get no row, so
+-- this table stays small. Exactly one member per group has is_representative = TRUE
+-- (the copy to keep); filter.decide fails every other member as 'duplicate_audio'.
+-- dupe_group_id is a stable content hash of the normalized text (NOT a sequence
+-- number), so ids survive re-runs and partial --sources scopes. See
+-- pipeline/nodes/dedup.py and pending_task.md T43.
+CREATE TABLE IF NOT EXISTS labels_dupe (
+    id                TEXT    PRIMARY KEY,
+    dupe_group_id     TEXT,
+    n_recordings      INTEGER,
+    n_segments        INTEGER,
+    is_representative BOOLEAN,
+    method            TEXT,
+    provenance        TEXT
+);
+
 CREATE TABLE IF NOT EXISTS raw_probe (
     raw_id         TEXT    PRIMARY KEY,
     channels       INTEGER,
@@ -686,3 +715,4 @@ CREATE TABLE IF NOT EXISTS segment_shard_migrations (
 CREATE INDEX IF NOT EXISTS idx_segments_source     ON segments (source);
 CREATE INDEX IF NOT EXISTS idx_segments_speaker_id ON segments (speaker_id);
 CREATE INDEX IF NOT EXISTS idx_labels_music_prob   ON labels_music (music_prob);
+CREATE INDEX IF NOT EXISTS idx_labels_dupe_group    ON labels_dupe (dupe_group_id);

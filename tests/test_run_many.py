@@ -13,6 +13,7 @@ from pipeline.nodes.filter import (
     run_filter_decide,
     run_filter_text,
 )
+from pipeline.nodes.dedup import run_dedup_scan
 from pipeline.nodes.g2p import run_g2p
 from pipeline.nodes.pause_plan import run_pause_plan
 from pipeline.nodes.ingest_download import run_ingest_commit
@@ -156,6 +157,19 @@ def test_run_speaker_cluster_uses_injected_conn(scratch_conn, monkeypatch):
 
     assert result == {
         "sources_processed": 0, "total_segments": 0, "total_speakers": 0, "run_id": None,
+    }
+
+
+def test_run_dedup_scan_uses_injected_conn(scratch_conn, monkeypatch):
+    def _boom(*a, **kw):
+        raise AssertionError("run_dedup_scan must not call connect() when conn is given")
+
+    monkeypatch.setattr("pipeline.catalog.catalog.connect", _boom)
+
+    result = asyncio.run(run_dedup_scan(conn=scratch_conn))
+
+    assert result == {
+        "processed": 0, "groups": 0, "duplicates": 0, "pruned": 0, "errors": 0,
     }
 
 

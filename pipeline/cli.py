@@ -496,6 +496,24 @@ async def _run_many_adapt_speaker_cluster(args: argparse.Namespace, conn) -> dic
     return await run_speaker_cluster(**kwargs)
 
 
+def _dedup_scan_kwargs(args: argparse.Namespace, sources: list[str] | None) -> dict:
+    """--min-recordings/--max-spread default to None so an unset flag falls through to
+    dedup.py's module constants rather than overwriting them with None (same pattern as
+    speaker.cluster's --stage1-threshold/--stage2-threshold)."""
+    kwargs = {"sources": sources, "limit": args.limit}
+    if args.min_recordings is not None:
+        kwargs["min_recordings"] = args.min_recordings
+    if args.max_spread is not None:
+        kwargs["max_duration_spread"] = args.max_spread
+    return kwargs
+
+
+async def _run_many_adapt_dedup_scan(args: argparse.Namespace, conn) -> dict:
+    from pipeline.nodes.dedup import run_dedup_scan
+    sources = [s.strip() for s in args.sources.split(",")] if args.sources else None
+    return await run_dedup_scan(conn=conn, **_dedup_scan_kwargs(args, sources))
+
+
 async def _run_many_adapt_speaker_turns(args: argparse.Namespace, conn) -> dict:
     from pipeline.nodes.speaker import run_speaker_turns
     return await run_speaker_turns(conn=conn, batch_size=args.batch, limit=args.limit)
@@ -659,6 +677,7 @@ RUN_MANY_ADAPTERS = {
     "speaker.embed": _run_many_adapt_speaker_embed,
     "speaker.cluster": _run_many_adapt_speaker_cluster,
     "speaker.turns": _run_many_adapt_speaker_turns,
+    "dedup.scan": _run_many_adapt_dedup_scan,
     "lang_screen.auto": _run_many_adapt_lang_screen_auto,
     "tier.assign": _run_many_adapt_tier_assign,
     "quality_tier.assign": _run_many_adapt_quality_tier_assign,
@@ -1058,6 +1077,19 @@ def cmd_run_embed_backfill(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_run_dedup_scan(args: argparse.Namespace) -> int:
+    import asyncio
+    import logging
+
+    from pipeline.nodes.dedup import run_dedup_scan
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    sources = [s.strip() for s in args.sources.split(",")] if args.sources else None
+    result = asyncio.run(run_dedup_scan(**_dedup_scan_kwargs(args, sources)))
+    print(f"\nDone: {result}")
+    return 0
+
+
 def cmd_run_speaker_turns(args: argparse.Namespace) -> int:
     import asyncio
     import logging
@@ -1367,6 +1399,20 @@ def main() -> int:
     p_run_spk_turns.add_argument("--limit", type=int, default=None,
                                   help="process only the first N discovered recordings (testing)")
     p_run_spk_turns.set_defaults(func=cmd_run_speaker_turns)
+    p_run_dedup = run_sub.add_parser("dedup.scan", help="T43: cross-recording duplicate-audio detection (CPU, whole-scope recompute); feeds filter.decide's duplicate_audio gate")
+    p_run_dedup.add_argument("--min-recordings", type=int, default=None,
+                              help="minimum DISTINCT recordings a normalized text must appear in "
+                                   "(default: None, uses dedup.py's DEDUP_MIN_RECORDINGS=2)")
+    p_run_dedup.add_argument("--max-spread", type=float, default=None,
+                              help="maximum (max-min)/mean duration spread within a group -- the "
+                                   "same-audio guard (default: None, uses "
+                                   "DEDUP_MAX_DURATION_SPREAD=0.10)")
+    p_run_dedup.add_argument("--sources", default=None,
+                              help="comma-separated source allow-list (default: all sources)")
+    p_run_dedup.add_argument("--limit", type=int, default=None,
+                              help="SMOKE TEST ONLY: cap candidate segments loaded. Truncates groups "
+                                   "mid-way, so stale-row pruning is skipped when set")
+    p_run_dedup.set_defaults(func=cmd_run_dedup_scan)
     p_run_tier = run_sub.add_parser("tier.assign", help="P4: verification-confidence tier (gold/auto_gold/silver/bronze/excluded), CPU in-supervisor")
     p_run_tier.add_argument("--batch", type=int, default=5000)
     p_run_tier.add_argument("--limit", type=int, default=None)

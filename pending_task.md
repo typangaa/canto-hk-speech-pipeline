@@ -108,7 +108,37 @@ Source: round-2 post-execution review of `docs/archive/PIPELINE_REVIEW_2026-07-1
 ## 🟠 Tier 2 — functional gaps, close before P6
 
 ### T41. Speaker over-merge: the extreme tail survives threshold calibration (found 2026-07-26)
-- **What**: T40 fixed the *bulk* of cross-recording over-merge (speakers containing an entire
+
+- **⚠️ Update 2026-07-26 (measured — this entry as originally written overstates the problem
+  by roughly 4×; read this before acting on anything below).** A live-catalog audit of all 25
+  speakers with >400 recordings splits the "tail" into three unrelated populations:
+  1. **3 clusters are not clustering errors at all** — `spk_015854` / `spk_016219` /
+     `spk_000634` are correctly-clustered *repeated advertisements and station idents*
+     (SBS NBN sponsor read, SBS Facebook/podcast-app ident). It really is one recorded voice
+     replayed across hundreds of episodes; the clustering did its job. Split out as **[[T43]]**,
+     which is where the fix belongs.
+  2. **~17 are plausibly genuine prolific hosts** — youtube/rthk anchors spanning 2–5
+     programs, 8–34 segments per recording, intruder gap ≤ 0.14 (`spk_000164`: 1,002
+     recordings but only 4 programs, gap 0.029). A news anchor across 1,000 clips of 4
+     programmes is what real data looks like. No evidence of over-merge.
+  3. **5 show the actual intruder signature** (per-program mean `centroid_cosine` gap > 0.15):
+     `spk_000174` 0.284 · `spk_000589` 0.280 · `spk_000007` 0.210 · `spk_001013` 0.187 ·
+     `spk_000377` 0.161. **This — 5 speakers, not 22 — is the real scope of T41.**
+- **Retract the "max distinct programs 667 → 694" metric.** It is measuring `spk_015854`, the
+  SBS station-ident cluster from population 1, and it is contaminated: SBS's `raw_files.program`
+  mixes the programme name with the per-episode title (the same cluster shows both
+  `SBS Cantonese 廣東話節目` and `打破教學四面牆廖sir遊學團…`), so "694 programs" is a field
+  artifact, not speaker degradation. Do not chase this number.
+- **Revised recommendation**: keep candidate fix **#2** (targeted stricter re-cluster of the
+  5 clusters with intruder gap > 0.15) and **drop #3 and #4 outright** — a genuinely global
+  Stage 2 (170GB vs 166GB available) and a `complete`-linkage switch requiring a full
+  recalibration are very large prices for a 5-speaker problem.
+- **Not verified**: population 2 has **no ground truth**. The intruder-gap proxy shares an
+  embedding space with the clustering itself, so it cannot detect an error the embeddings
+  themselves make. Listening to 3 clips each from `spk_000164` / `spk_001077` is the only
+  real check, ~10 minutes.
+
+- **What** (original entry, retained): T40 fixed the *bulk* of cross-recording over-merge (speakers containing an entire
   sub-program below the same-speaker bar: 68 → 2). It did **not** fix the tail. After T40,
   **22 `speaker_id`s still span more than 500 distinct recordings, the largest covering
   2,189**; max distinct programs under one `speaker_id` actually rose slightly, 667 → 694.
@@ -319,10 +349,18 @@ implementation.
 ## Suggested execution order
 
 ```
+Next up (2026-07-26):      T41 scope-reduced (5 speakers) -> Phase C -> Phase D
 Ongoing, non-blocking:     T1 (human QA, owner-paced, code-switch focus — reclassified 2026-07-23)
-Schedule into P6 proper:   T9 (depends on T1), T10, T14 levers (3)+(4) live-validation
+Schedule into P6 proper:   T9 (depends on T1), T10 (merge design with T43's layer-3 audio
+                           fingerprint — build ONE hasher, not two), T14 levers (3)+(4)
+                           live-validation, T43 phase 2 (MinHash over group representatives)
 Pulled by training needs:  T13
 ```
+(2026-07-26: **T43 is DONE** — 47,529 duplicated segments removed, manifest 746,474 → 699,164
+entries / 1,689.0h → 1,586.7h. Phase C's per-speaker/per-program hour distributions must now
+be re-read from the CURRENT manifest, not from any figure quoted before this date. The
+scope-reduced T41 still goes ahead of C for the same reason. T42 is unsequenced — no
+dependency either way.)
 (updated 2026-07-23 — T1 reclassified from Tier 1/"do now" to an ongoing, non-blocking
 owner-paced item; see the "Ongoing" section above. Nothing else in this list currently
 depends on it landing by any particular point. Prior update 2026-07-19 — the T23+T24
@@ -338,6 +376,348 @@ the prior 2026-07-17 update; see Done section for what actually landed and when.
 ## Done
 
 > Entries dated 2026-07-16 and earlier rotated out to `DECISIONS.md` (2026-07-19 cleanup pass) to keep this file to the recent working window — same rotation `PROGRESS.md` uses. Full history is in `DECISIONS.md`, chronological, nothing lost.
+
+### T43. Repeated-boilerplate / duplicate-audio gate — new `dedup.scan` node — done 2026-07-26
+
+- **Full write-up**: `DECISIONS.md` 2026-07-26 "T43" entry. Everything below is the original
+  plan + measurement, kept verbatim because `DECISIONS.md` cites its tables and its
+  "Rejected alternatives" section by name.
+- **Shipped**: new node `pipeline/nodes/dedup.py` (`dedup.scan`, CPU, whole-scope recompute,
+  13s over 1,241,610 segments); new `labels_dupe` sidecar + `filters.dupe_checked` /
+  `filters.dupe_group_id`; `duplicate_audio` gate wired last in `filter.decide`'s cascade;
+  `pipe run dedup.scan --min-recordings/--max-spread/--sources/--limit` + `run-many` adapter;
+  44 new tests (`tests/test_dedup_node.py` 31, `tests/test_filter_node.py` +12,
+  `tests/test_run_many.py` +1).
+- **Two deviations from the plan below, both correctness rather than polish** — full rationale
+  in `DECISIONS.md`:
+  1. `choose_representative` prefers a copy that passes every *other* gate before ranking on
+     agreement/DNSMOS/id. Without it, 892 groups would have lost their last usable copy
+     (removals 47,529 → 48,421) because the kept copy failed DNSMOS and the good copies had
+     already been marked non-representative. Verified post-run: **0** groups have an eligible
+     member but an ineligible representative.
+  2. `DECIDE_DISCOVER_SQL` needs **four** re-trigger clauses, not the one the
+     `lang_label_checked`/`speaker_checked` pattern uses, because `dedup.scan` is a recompute
+     rather than an append-only labeller: row lands, row *disappears* (group fell below K),
+     and representative flips in either direction. The flip clauses self-clear — verified live,
+     `discover_decide()` returned 0 immediately after the corpus-wide run.
+- **Corpus-wide**: 69,290 groups / 199,415 member rows / 130,125 non-representative →
+  **47,529** newly excluded as `duplicate_audio`. Manifest **746,474 → 699,164 entries**,
+  **1,689.0h → 1,586.7h**, speakers 6,477 → 6,458, train/val 690,607/8,557. Tiers gold
+  197→183, auto_gold 369,819→336,663, silver 257,926→246,147, bronze 118,532→116,171.
+  `report.build` **10/10 criteria, overall=READY**. `pytest` 619/619, `catalog verify` clean.
+- **Sanity check** (rollout step 4, weighted to the 2-recording band and 8–15-char texts, the
+  two riskiest places): every sampled group was same-day/next-day re-broadcast news across
+  different video IDs with durations matching to the centisecond; the ≥20-recording sample was
+  100% boilerplate (SBS idents, app promos, recurring programme-open clips). Zero coincidental
+  matches.
+- **Still open, deliberately**: exact-normalized matching under-collapses groups when ASR
+  renders the same utterance differently (~8 groups for one NBN ad). Phase 2 = character n-gram
+  MinHash over group representatives; phase 3 = audio fingerprint, to be designed together with
+  [[T10]] rather than as a second hasher. See items 8–10 below.
+
+
+**Trigger**: measuring [[T41]] found that 3 of the 4 worst "over-merge" clusters are **not
+clustering errors at all** — they are correctly-clustered repeated advertisements and station
+identifications (SBS NBN sponsor read in Cantonese *and* English, SBS Facebook/podcast-app
+ident). The clustering was right; the corpus content is wrong. `spk_000634` alone ships
+**4,667 manifest-eligible copies of one NBN ad read**.
+
+#### Measured evidence (2026-07-26, full catalog, 1,240,500 segments with `best_text`)
+
+> Every "47,523" below is the pre-implementation estimate; the shipped run removed **47,529**.
+> The 6-segment drift is the catalog moving between the measurement and the run, not a
+> modelling error — the group count matched exactly (69,290). Do not chase it.
+
+Normalized-text (`NFKC` → lowercase → strip non-word/non-CJK) cross-recording repeat groups:
+
+| appears in ≥N recordings | groups | segments | manifest-eligible | keep-one would remove |
+|---|---|---|---|---|
+| **≥2** | **71,898** | **211,748** | **86,704** | **50,481** |
+| ≥3 | 22,180 | 103,658 | 34,728 | 24,756 |
+| ≥5 | 2,477 | 32,173 | 8,611 | 7,574 |
+| ≥10 | 242 | 18,405 | 4,331 | 4,261 |
+| ≥20 | 100 | 16,491 | 4,002 | 3,968 |
+
+**Not an SBS-only problem** (≥5 recordings, segments): podcast 18,132 / **youtube 12,842** /
+rthk 1,199.
+
+**The repeats are the same audio, not re-reads** — this is what makes keep-one lossless:
+
+| band | groups | median duration spread | <5% spread | single `speaker_id` |
+|---|---|---|---|---|
+| **2 rec** | **49,718** | **0.003** | **92%** | **85%** |
+| 3–4 rec | 19,703 | 0.007 | 89% | 77% |
+| 5–9 rec | 2,235 | 0.014 | 81% | 72% |
+| 10–19 rec | 142 | 0.061 | 43% | 66% |
+| ≥20 rec | 100 | 0.059 | 47% | 50% |
+
+Duration agreeing to **0.3–0.7%** across different recordings is byte-identical audio
+re-broadcast. A human re-reading the same script never lands that close.
+
+**The 2-recording band is the SAFEST, not the riskiest** — counter-intuitive, but the
+mechanism is clear: a 2-recording group is a pure re-broadcast pair, whereas the high bands
+mix in boilerplate that was re-recorded or re-mixed over the years (hence their looser 0.059–
+0.061 spreads). False-positive ceiling in the 2-rec band, using "duration spread > 20%" as the
+proxy for *not* the same audio:
+
+| normalized text length | groups | keep-one removes | groups with spread > 20% | at-risk removals |
+|---|---|---|---|---|
+| 8–15 chars | 2,678 | 942 | 1% | 9 |
+| 16–25 chars | 14,776 | 7,453 | 0% | 70 |
+| 26–40 chars | 15,461 | 8,623 | 0% | 36 |
+| >40 chars | 16,766 | 8,703 | 0% | 32 |
+
+**147 at-risk out of 25,725 removals = 0.57%, and that is a ceiling.** Hand-sampling 18
+random 2-rec groups: all full sentences, spreads 0.00–0.06, zero coincidental matches.
+Hand-sampling 12 groups from the 8–15-character band (the highest coincidence risk): 11 of 12
+still identical audio.
+
+**Minor bonus — train/val leakage.** 46 duplicate groups straddle the train/val boundary,
+so **53 val segments (0.61% of the 8,684-segment val set) have their exact audio also sitting
+in train**. Small, because `train_val_split()` already partitions by `speaker_id` and
+duplicates usually share one — report it as hygiene, not as the headline justification.
+
+**Two populations, both correctly handled by keep-one:**
+- **3–19 recordings** — overwhelmingly re-broadcast news packages (TVB running the same story
+  across morning/noon/evening bulletins). The *content* is good; the duplicate copies add zero
+  phonetic diversity and are pure memorization / prosody-bias risk.
+- **≥20 recordings** — 100% boilerplate in a 26-group hand check: SBS/RTHK sponsor reads,
+  station idents, disclaimers, programme intros. Most high-`music_prob` ones already fail
+  filters; what leaks into the manifest is the **low-music voice-over ad reads**
+  (`瀏覽nbn.com.au…` at 1,067 + 491 + 381 + 317 + 194 + 176 + 152 + 149 eligible copies).
+
+**`labels_music` alone cannot do this job.** Corpus baseline `music_prob` mean 0.089 /
+median 0.052. The two jingle-backed idents score 0.785 / 0.507 — but `spk_000634`, the
+cluster doing the most manifest damage, scores mean 0.282 / **median 0.078**, i.e.
+indistinguishable from baseline. It is a clean voice-over with no music bed. Tightening a
+music gate would miss the largest offender entirely.
+
+**Owner decisions 2026-07-26**:
+1. Policy = **keep one, drop the rest** (not drop-all).
+2. **Single tier only** — `K >= 2` and `duration spread <= 0.10`, nothing else. A proposed
+   second tier (drop-all for boilerplate) was measured and declined; see "Rejected
+   alternatives" below so it is not re-derived.
+
+#### Superseded reasoning — do not re-derive
+
+An earlier pass this session recommended **K=5**, reasoning that K=3 "would sweep in
+legitimate short repeated conversational phrases". Hand-sampling 22 groups from each band
+falsified this: *both* bands are dominated by re-broadcast news, not conversational filler.
+The duration-spread measurement then showed those re-broadcasts are identical audio, which
+makes keep-one lossless at **every** K. The K=5 recommendation was wrong, and wrong for a
+reason that does not survive contact with the data — do not restore it without re-measuring.
+
+#### Why this cannot live in `filter.decide`
+
+Every existing gate (`duration`, `snr`, `dnsmos`, `english_ratio`, `mandarin_audio`,
+`speaker_purity`) is **per-segment and stateless**. "Repetition" is not a property of a
+segment — it exists only in relation to other segments, in other recordings. It therefore
+needs a new node plus a sidecar table, wired through the established late-arrival re-trigger
+pattern, not a new threshold in an existing gate.
+
+#### Implementation (as planned — shipped essentially verbatim; the two deviations are in the Shipped block above)
+
+**1. Schema (`pipeline/catalog/schema.sql`)** — additive, same idiom as the existing
+`ADD COLUMN IF NOT EXISTS` lines. Mind the trailing-`;`-in-a-comment trap (see CLAUDE.md).
+- New table `labels_dupe`: `id VARCHAR PRIMARY KEY, dupe_group_id VARCHAR, n_recordings
+  INTEGER, n_segments INTEGER, is_representative BOOLEAN, method VARCHAR, provenance VARCHAR`
+  — sidecar, keyed by segment `id`, exactly like `labels_music` / `labels_overlap`.
+- `filters.dupe_checked BOOLEAN` — late-arrival bookkeeping, mirrors `lang_label_checked`
+  and `speaker_checked`.
+- `filters.dupe_group_id VARCHAR` — stored for audit alongside the `duplicate_audio`
+  `fail_reason` it produces (same convention as `centroid_cosine` / `mandarin_audio_prob`).
+
+**2. New node `pipeline/nodes/dedup.py`**
+- `DEDUP_MIN_RECORDINGS = 2` and `DEDUP_MAX_DURATION_SPREAD = 0.10` module constants
+  (see "Threshold" below).
+- **Duration-spread guard — this is what makes the gate mean "same audio" instead of merely
+  "same text".** Compute `(max(duration) - min(duration)) / mean(duration)` over a group's
+  members; if it exceeds `DEDUP_MAX_DURATION_SPREAD`, emit **no rows for that group** — the
+  members are different renditions (a genuine coincidence, or the same script read twice),
+  and keep-one would be discarding real diversity. Measured cost of the guard at K=2: removals
+  drop 50,481 → 47,523, i.e. **6%**, in exchange for eliminating the entire not-same-audio
+  tail. Cheapest correctness win in this design; do not drop it to recover the 6%.
+- `normalize_text(t)` — `NFKC` → `.lower()` → `re.sub(r"[^\w一-鿿]+", "", …)`. This is the
+  exact function the table above was measured with; changing it invalidates every number here.
+- `dupe_group_id` = `sha1(normalized_text).hexdigest()[:12]` — a **stable content hash**, not
+  a sequence number, so ids survive re-runs, partial scopes, and later re-clustering.
+- **Whole-scope recompute, NOT an anti-join** — same discovery contract as `speaker.cluster`,
+  and for the same reason: an existing segment's group membership changes when a *new*
+  recording pushes its group over K. A bare row-existence anti-join would freeze the corpus at
+  its first scan (this is the `provenance` gotcha in CLAUDE.md, in a new costume).
+- `choose_representative(members)` — **must be deterministic** or re-runs thrash the manifest:
+  highest `asr_agreement.agreement`, tie-break highest `filters_acoustic.dnsmos_ovrl`,
+  tie-break lowest `id` lexicographically. Keep the *best* copy, not an arbitrary one.
+- Only groups with `n_distinct_recordings >= min_recordings` are emitted at all; everything
+  else writes no row, so `labels_dupe` stays small.
+- `run_dedup_scan(*, conn=None, min_recordings=DEDUP_MIN_RECORDINGS, sources=None,
+  limit=None)` — the standard `conn=None` injection contract for `run-many`; writes via
+  `upsert_rows` (`INSERT OR REPLACE`), chunked like `CLUSTER_WRITE_BATCH`.
+
+**3. `pipeline/nodes/filter.py` wiring** — an exact mirror of T9's `speaker_checked` pattern.
+- `decide_row()`: new trailing params `dupe_is_representative: bool | None = None,
+  dupe_present: bool = False`. New cascade branch **after** the `speaker_purity` branch (last,
+  same "independent trust signal runs last" placement as T20/T22/T9):
+  `elif dupe_is_representative is False: final_pass, reason = False, "duplicate_audio"`.
+  `None` (never scanned) skips the gate. Output row gains `"dupe_checked": dupe_present,
+  "dupe_group_id": …`.
+- `DECIDE_DISCOVER_SQL`: `LEFT JOIN labels_dupe d ON ft.id = d.id`, select
+  `d.is_representative, (d.id IS NOT NULL) AS dupe_present`, and add
+  `OR (COALESCE(f.dupe_checked, FALSE) = FALSE AND d.id IS NOT NULL)` to the re-trigger WHERE
+  clause — `dedup.scan` has no ordering guarantee relative to `filter.decide`.
+  **Column order in the SELECT must match `decide_row`'s new trailing params exactly** —
+  verify with `--limit 5` before any full run. `run_filter_decide()` needs no change (generic
+  `decide_row(*r)` unpacking).
+
+**4. `pipeline/cli.py`**: register `dedup.scan` with `--min-recordings`, `--sources`,
+  `--limit`; add the `_run_many_adapt_*` shim if it is to be paired under `run-many`.
+
+**5. Tests**
+- `tests/test_dedup_node.py` (new): `normalize_text` collapses punctuation/width/case;
+  `dupe_group_id` is stable across calls and process restarts; a group below
+  `min_recordings` emits nothing; a group at exactly `min_recordings` emits; **the same
+  text in N segments of ONE recording is not a duplicate group** (the invariant is
+  cross-*recording*, not cross-segment — a speaker legitimately repeating themselves in one
+  episode must not be gated); **a group whose duration spread exceeds
+  `DEDUP_MAX_DURATION_SPREAD` emits nothing even when its recording count clears K** (the
+  same-audio guard — this is the test that stops the gate from degrading back into
+  same-text-only matching); a group exactly at the spread limit is kept (boundary);
+  `choose_representative` picks highest agreement, then highest
+  dnsmos, then lowest id, and is stable when re-run on a shuffled member list; exactly one
+  member per group has `is_representative = TRUE`; `run_dedup_scan` honours `conn=None`
+  and returns the standard empty-input shape.
+- `tests/test_filter_node.py`: `decide_row` fails a non-representative → `duplicate_audio`;
+  passes a representative; passes when `dupe_is_representative=None`; a segment already
+  failing an earlier gate keeps its earlier `fail_reason` (cascade-order proof); stores
+  `dupe_checked` true/false. Plus four `discover_decide()` re-trigger tests copied verbatim
+  from the existing `lang_label_checked` / `speaker_checked` set, substituted for
+  `labels_dupe` / `dupe_checked`.
+- `tests/test_catalog.py`: the manifest-count and speaker-count baselines **will move** —
+  expect to update them in the same commit, with a comment saying why (same discipline as
+  T40's `BASELINE_SPEAKERS` bump).
+- `tests/test_run_many.py`: add `dedup.scan` to the `conn=None` contract coverage.
+
+**6. Rollout order**
+1. Land schema + node + wiring; run new unit tests.
+2. `pipe run dedup.scan --limit 200` smoke test, then `pipe run filter.decide --limit 5` to
+   verify SELECT/param column alignment.
+3. Full `pipe run dedup.scan` (whole-scope recompute, CPU, no audio I/O — should be minutes,
+   not hours).
+4. **Sanity check before the corpus-wide `filter.decide` — report numbers before
+   proceeding.** Sample 30 groups at the chosen K and confirm (a) they are boilerplate or
+   re-broadcast, not distinct content that merely normalizes alike, and (b) the chosen
+   representative really is the best-quality copy. Abort/report if a large fraction of
+   sampled groups contain acoustically *different* renditions, which would mean the
+   duration-spread guard is not doing its job. Because K=2 is the aggressive end of the
+   measured range, weight this sample toward the 2-recording band and toward short
+   (8–15-character) texts — the two places a coincidental match is most plausible.
+5. Full `pipe run filter.decide` (the `dupe_checked` re-trigger means essentially the whole
+   corpus re-decides — comparable scope to T33/T34/T9's corpus-wide passes).
+6. `manifest.build` → `manifest.export` → `report.build`.
+7. `pipe catalog verify` + full `pytest`.
+8. `DECISIONS.md` entry (with real exclusion counts) + move this entry to Done.
+
+**7. Threshold — `DEDUP_MIN_RECORDINGS = 2` + `DEDUP_MAX_DURATION_SPREAD = 0.10`.**
+
+| K | keep-one removes | % of the 763,375 eligible | marginal band's median duration spread |
+|---|---|---|---|
+| **2 (recommended)** | **50,481** → **47,523** with the guard | 6.2% | 0.003 |
+| 3 | 24,756 | 3.2% | 0.007 |
+| 5 | 7,574 | 1.0% | 0.014 |
+| 20 | 3,968 | 0.5% | 0.059 |
+
+K=2 was measured after an owner request and it **inverted the expected risk gradient**: the
+marginal band is the tightest-matching of all (median spread 0.003, 92% under 5%, 85% single
+`speaker_id`), with a 0.57% false-positive *ceiling* that the duration-spread guard then
+removes. Quantity is not the binding constraint on this corpus (1,689h against a canto-tts
+need far below it), so trading 6.2% of eligible segments — all of them literal duplicate
+audio — for the removal of memorization/prosody-bias risk is strongly favourable.
+
+**This is reversible.** Nothing is deleted from disk; `filters.pass` is recomputed, and
+`filters.dupe_group_id` records exactly which group drove each exclusion. K can be raised and
+the manifest re-exported without re-scanning. That is what justifies picking the aggressive
+end of the range rather than the cautious one.
+
+#### Rejected alternatives — measured 2026-07-26, do not re-derive
+
+A **second tier** was proposed: on top of keep-one, *drop-all* for groups judged to be pure
+boilerplate. It was measured against the single-tier baseline of 47,523 removals and
+**declined by the owner**. Keep the numbers here so the idea is not re-litigated:
+
+| proposed second tier (drop-all) | groups hit | removals beyond single-tier |
+|---|---|---|
+| K ≥ 5 | 2,227 | **+926 — harmful, see below** |
+| K ≥ 10 | 170 | +36 |
+| K ≥ 20 | 69 | +19 |
+| time span ≥ 90 days | 711 | +150 |
+| time span ≥ 180 days | 384 | +77 |
+| time span ≥ 365 days | 95 | +17 |
+
+Two findings from that measurement are worth keeping even though the tier was declined:
+
+1. **`K >= 5` would have been actively harmful.** Recording count is a poor proxy for
+   "boilerplate": the 5–9 band's median publication-date span is **0 days** with median
+   `music_prob` 0.059 (= the corpus baseline), i.e. same-day news re-broadcast, not
+   advertising. Its +926 removals are the *last remaining copy* of ~900 legitimate news
+   sentences. If a boilerplate tier is ever revisited, do not use K for it.
+2. **Publication-date span is the real discriminator**, and the break is at 10 recordings,
+   not 5 — news is time-bound, advertising is not:
+
+   | band | median span (days) | median `music_prob` |
+   |---|---|---|
+   | 2 rec | 0 | 0.058 |
+   | 3–4 rec | 0 | 0.059 |
+   | 5–9 rec | 0 | 0.059 |
+   | 10–19 rec | **199** | **0.693** |
+   | 20–49 rec | 313 | 0.788 |
+   | ≥50 rec | 350 | 0.710 |
+
+   A span rule also catches low-count boilerplate that no K rule can reach — Shopify /
+   Patreon / merch / Apple-TV promos appearing in only 2–6 recordings spread 183–544 days
+   apart. `raw_files.pub_date` is populated for all 15,897 rows, so this costs no new
+   computation if it is ever wanted.
+
+**Why every second tier is marginal**: the existing gates (English/other-language, music,
+DNSMOS) already reject ~96% of boilerplate copies, and keep-one removes all but one of the
+rest. A drop-all tier can only take that final representative — a few dozen segments. The
+single tier already captures essentially all of the available benefit, which is what makes
+declining the second tier the right call rather than a compromise.
+
+**8. Known limitation — ASR variance under-collapses groups.** The single NBN ad occupies
+**~8 distinct normalized-text groups** (465 / 381 / 311 / 172 / 163 / 136 / 126 … recordings
+each) because the ASR renders the URL differently every time
+(`瀏覽mbn.com.au` / `瀏覽www.mbn.com.au` / `瀏覽nbn.com.au` / `瀏覽嘅mbn.com.au` /
+`瀏覽啊,mbn.com.au` …). Exact-normalized matching therefore keeps ~8 copies where 1 would do.
+Fix is a **second pass: character n-gram MinHash + Jaccard over group representatives** —
+standard LLM-corpus dedup practice. Ship exact-normalized first (it captures the mass and is
+trivially auditable), then MinHash as a measured phase 2.
+
+**9. Layer 3 — audio fingerprint.** The fully robust answer is a content hash over the audio
+(Chromaprint/AcoustID, or an in-house mel-spectrogram spectral-peak hash), which collapses
+every ASR variant at once and needs no text. This is **the same mechanism as [[T10]]
+(content-hash linkage), one level down** (segment rather than file) — design the two together
+rather than building two hashers.
+
+**10. Caveat on the "same audio" claim.** One group (`你聽緊嘅系SBS電台廣東話節目。`,
+166 recordings) has duration spread 3.19 — some groups mix a short ident with longer
+utterances that happen to normalize identically. Harmless under keep-one (it keeps the
+best copy), but `dupe_group_id` is *not* a strict proof of byte-identical audio, and should
+not be documented as one.
+> **As shipped**: that particular group is now *rejected outright* — 3.19 is far past
+> `DEDUP_MAX_DURATION_SPREAD = 0.10`, so it emits no rows at all and its 166 copies all stay
+> in the corpus. The caveat still stands in principle for groups *inside* the guard (10% of
+> mean duration is loose enough to admit some variation), so keep treating `dupe_group_id`
+> as "same utterance, near-identical length", not as a byte-identity proof.
+
+**Sequencing** (resolved — T43 ran first, as argued here): removing the duplicated segments
+shifts per-speaker and per-program hour distributions, which are exactly Phase C (diversity
+rebalance)'s inputs. Actual movement was **746,474 → 699,164 entries, 1,689.0h → 1,586.7h**
+(the estimate above said ~699,000 / ~1,580h). Phase C must therefore re-read its distributions
+from the current manifest; every per-speaker/per-program figure quoted before 2026-07-26 is
+stale by 102 hours. Same argument still puts the scope-reduced [[T41]] ahead of C.
+
+- **Depends on**: nothing. Related: [[T41]] (which surfaced it), [[T10]] (shared hashing
+  design), [[T42]].
 
 ### T40. Speaker calibration split into two spaces + cannot-link scoped to 1a — done 2026-07-26
 - **What**: full write-up `DECISIONS.md` 2026-07-26 — read that, this is a summary. A

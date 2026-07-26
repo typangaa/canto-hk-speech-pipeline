@@ -612,3 +612,188 @@ def test_discover_decide_excludes_once_speaker_checked_true(scratch_conn):
         "VALUES ('a', TRUE, 'filter_decide', 2, TRUE)"
     )
     assert discover_decide(conn) == []
+
+
+# ---------------------------------------------------------------------------
+# T43 (2026-07-26): the duplicate_audio gate, driven by labels_dupe
+# (pipeline/nodes/dedup.py). Unlike the two gates above this one DOES gate
+# pass/fail. Its re-trigger is symmetric -- dedup.scan is a whole-scope
+# recompute, so a labels_dupe row can disappear or flip its representative,
+# neither of which a one-way "has a row landed yet" test would catch.
+# ---------------------------------------------------------------------------
+
+def test_decide_row_fails_non_representative_as_duplicate_audio():
+    row = decide_row(
+        "id22", True, None, 0.1, 0.05, "yue", 0.9,
+        True, None, 30.0, 3.5, 3.2,
+        dupe_is_representative=False, dupe_present=True, dupe_group_id="abc123abc123",
+    )
+    assert row["pass"] is False
+    assert row["fail_reason"] == "duplicate_audio"
+    assert row["dupe_group_id"] == "abc123abc123"
+
+
+def test_decide_row_passes_representative():
+    row = decide_row(
+        "id23", True, None, 0.1, 0.05, "yue", 0.9,
+        True, None, 30.0, 3.5, 3.2,
+        dupe_is_representative=True, dupe_present=True, dupe_group_id="abc123abc123",
+    )
+    assert row["pass"] is True
+    assert row["fail_reason"] is None
+    assert row["dupe_checked"] is True
+
+
+def test_decide_row_passes_when_not_yet_scanned():
+    """dedup.scan hasn't reached this segment, or it is in no duplicate group at
+    all -- must not fail closed."""
+    row = decide_row(
+        "id24", True, None, 0.1, 0.05, "yue", 0.9,
+        True, None, 30.0, 3.5, 3.2,
+    )
+    assert row["pass"] is True
+    assert row["dupe_checked"] is False
+    assert row["dupe_group_id"] is None
+
+
+def test_decide_row_earlier_gate_wins_over_duplicate_audio():
+    """Cascade order: the dupe gate runs dead last, so a segment already failing an
+    earlier gate keeps that earlier, more informative fail_reason."""
+    row = decide_row(
+        "id25", True, None, 0.1, 0.05, "yue", 0.9,
+        True, None, 30.0, 3.5, 3.2,
+        audio_lang="cmn", audio_cmn_prob=0.99, lang_label_present=True,
+        dupe_is_representative=False, dupe_present=True, dupe_group_id="abc123abc123",
+    )
+    assert row["pass"] is False
+    assert row["fail_reason"] == "mandarin_audio"
+
+
+def _seed_decide_inputs_with_dupe(conn, seg_id, *, is_representative=False, group="g1"):
+    _seed_decide_inputs(conn, seg_id, decided=False)
+    conn.execute(
+        "INSERT INTO labels_dupe (id, dupe_group_id, n_recordings, n_segments, "
+        "is_representative, method, provenance) VALUES (?, ?, 2, 2, ?, "
+        "'exact_normalized_text', 'dedup_scan')",
+        [seg_id, group, is_representative],
+    )
+
+
+def test_discover_decide_picks_up_segment_with_no_dupe_row_yet(scratch_conn):
+    conn = scratch_conn
+    _seed_decide_inputs(conn, "a", decided=False)
+    rows = discover_decide(conn)
+    assert [r[0] for r in rows] == ["a"]
+
+
+def test_discover_decide_reevaluates_once_dupe_row_lands_after_decision(scratch_conn):
+    """filter.decide already decided this id without a labels_dupe row
+    (dupe_checked left NULL/FALSE); dedup.scan has since landed one."""
+    conn = scratch_conn
+    _seed_decide_inputs(conn, "a", text_model_count=2, decided=True, decided_model_count=2)
+    conn.execute(
+        "INSERT INTO labels_dupe (id, dupe_group_id, n_recordings, n_segments, "
+        "is_representative, method, provenance) "
+        "VALUES ('a', 'g1', 2, 2, FALSE, 'exact_normalized_text', 'dedup_scan')"
+    )
+    rows = discover_decide(conn)
+    assert [r[0] for r in rows] == ["a"]
+
+
+def test_discover_decide_excludes_once_dupe_checked_true(scratch_conn):
+    """Already accounted for -- must not re-trigger on every run."""
+    conn = scratch_conn
+    _seed_decide_inputs(conn, "a", text_model_count=2)
+    conn.execute(
+        "INSERT INTO labels_dupe (id, dupe_group_id, n_recordings, n_segments, "
+        "is_representative, method, provenance) "
+        "VALUES ('a', 'g1', 2, 2, TRUE, 'exact_normalized_text', 'dedup_scan')"
+    )
+    conn.execute(
+        "INSERT INTO filters (id, pass, provenance, text_model_count, dupe_checked) "
+        "VALUES ('a', TRUE, 'filter_decide', 2, TRUE)"
+    )
+    assert discover_decide(conn) == []
+
+
+def test_discover_decide_reevaluates_when_dupe_row_disappears(scratch_conn):
+    """The clause the one-way pattern misses: dedup.scan is a whole-scope recompute,
+    so a group can fall back below K and its rows get pruned. Without this the
+    segment stays excluded forever on a verdict the catalog no longer supports."""
+    conn = scratch_conn
+    _seed_decide_inputs(conn, "a", text_model_count=2)
+    conn.execute(
+        "INSERT INTO filters (id, pass, fail_reason, provenance, text_model_count, "
+        "dupe_checked, dupe_group_id) "
+        "VALUES ('a', FALSE, 'duplicate_audio', 'filter_decide', 2, TRUE, 'g1')"
+    )
+    rows = discover_decide(conn)
+    assert [r[0] for r in rows] == ["a"]
+
+
+def test_discover_decide_reevaluates_when_representative_flips_away(scratch_conn):
+    """This segment used to be the representative (passing); a better copy has since
+    arrived and it is now a non-representative that must be excluded."""
+    conn = scratch_conn
+    _seed_decide_inputs_with_dupe(conn, "a", is_representative=False)
+    conn.execute(
+        "INSERT INTO filters (id, pass, provenance, text_model_count, dupe_checked, "
+        "dupe_group_id) VALUES ('a', TRUE, 'filter_decide', 2, TRUE, 'g1')"
+    )
+    rows = discover_decide(conn)
+    assert [r[0] for r in rows] == ["a"]
+
+
+def test_discover_decide_reevaluates_when_representative_flips_to_this_segment(scratch_conn):
+    """The mirror case: excluded as duplicate_audio, but it is now the copy to keep."""
+    conn = scratch_conn
+    _seed_decide_inputs_with_dupe(conn, "a", is_representative=True)
+    conn.execute(
+        "INSERT INTO filters (id, pass, fail_reason, provenance, text_model_count, "
+        "dupe_checked, dupe_group_id) "
+        "VALUES ('a', FALSE, 'duplicate_audio', 'filter_decide', 2, TRUE, 'g1')"
+    )
+    rows = discover_decide(conn)
+    assert [r[0] for r in rows] == ["a"]
+
+
+def test_discover_decide_tuple_order_matches_decide_row_params(scratch_conn):
+    """DECIDE_DISCOVER_SQL's SELECT order must line up with decide_row()'s positional
+    params -- run_filter_decide() unpacks with a bare decide_row(*r), so a misaligned
+    column silently feeds the wrong value into the wrong gate instead of raising.
+    Every distinguishable trailing signal is set to a value that can only have come
+    from its own column."""
+    conn = scratch_conn
+    _seed_decide_inputs_with_dupe(conn, "a", is_representative=False, group="grp_xyz")
+    conn.execute("INSERT INTO labels_lang (id, lang, cmn_prob, lang_prob) "
+                 "VALUES ('a', 'yue', 0.02, 0.77)")
+    conn.execute("INSERT INTO speakers (id, speaker_id, centroid_cosine) "
+                 "VALUES ('a', 'a_spk', 0.66)")
+
+    rows = discover_decide(conn)
+    assert len(rows) == 1
+    row = decide_row(*rows[0])
+
+    assert row["id"] == "a"
+    assert row["lang_label_checked"] is True
+    assert row["mandarin_audio_prob"] == 0.02
+    assert row["audio_lang_prob"] == 0.77
+    assert row["speaker_checked"] is True
+    assert row["centroid_cosine"] == 0.66
+    assert row["dupe_checked"] is True
+    assert row["dupe_group_id"] == "grp_xyz"
+    assert row["fail_reason"] == "duplicate_audio"
+
+
+def test_discover_decide_settles_after_one_redecide(scratch_conn):
+    """The flip clauses compare stored verdict against current labels_dupe with no
+    snapshot column, so they must self-clear -- otherwise every run re-decides the
+    whole corpus forever."""
+    conn = scratch_conn
+    _seed_decide_inputs_with_dupe(conn, "a", is_representative=False)
+    conn.execute(
+        "INSERT INTO filters (id, pass, fail_reason, provenance, text_model_count, "
+        "dupe_checked, dupe_group_id) "
+        "VALUES ('a', FALSE, 'duplicate_audio', 'filter_decide', 2, TRUE, 'g1')"
+    )
+    assert discover_decide(conn) == []

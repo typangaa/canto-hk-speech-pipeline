@@ -769,11 +769,13 @@ DECIDE_DISCOVER_SQL = """
            fa.pass, fa.fail_reason, fa.snr_db, fa.dnsmos_sig, fa.dnsmos_ovrl,
            ft.asr_model_count, ll.lang, ll.cmn_prob, ll.lang_prob,
            (ll.id IS NOT NULL) AS lang_label_present,
-           sp.centroid_cosine, (sp.id IS NOT NULL) AS speaker_present
+           sp.centroid_cosine, (sp.id IS NOT NULL) AS speaker_present,
+           d.is_representative, (d.id IS NOT NULL) AS dupe_present, d.dupe_group_id
     FROM filters_text ft
     LEFT JOIN filters_acoustic fa ON ft.id = fa.id
     LEFT JOIN labels_lang ll ON ft.id = ll.id
     LEFT JOIN speakers sp ON ft.id = sp.id
+    LEFT JOIN labels_dupe d ON ft.id = d.id
     LEFT JOIN filters f ON ft.id = f.id AND f.provenance = 'filter_decide'
     WHERE (ft.pass = FALSE OR fa.id IS NOT NULL)
       AND (
@@ -781,8 +783,26 @@ DECIDE_DISCOVER_SQL = """
         OR f.text_model_count IS DISTINCT FROM ft.asr_model_count
         OR (COALESCE(f.lang_label_checked, FALSE) = FALSE AND ll.id IS NOT NULL)
         OR (COALESCE(f.speaker_checked, FALSE) = FALSE AND sp.id IS NOT NULL)
+        OR (COALESCE(f.dupe_checked, FALSE) = FALSE AND d.id IS NOT NULL)
+        OR (COALESCE(f.dupe_checked, FALSE) = TRUE AND d.id IS NULL)
+        OR (d.is_representative = FALSE AND COALESCE(f.pass, FALSE) = TRUE)
+        OR (d.is_representative = TRUE AND f.fail_reason = 'duplicate_audio')
       )
 """
+# T43's dupe re-trigger needs FOUR clauses where lang_label_checked/speaker_checked
+# need one, because dedup.scan is a whole-scope RECOMPUTE, not an append-only labeller:
+#   1. a labels_dupe row landed for an already-decided segment (the standard
+#      late-arrival case, identical to the two gates above);
+#   2. a labels_dupe row DISAPPEARED -- its group fell back below K, or a duration
+#      outlier joined and broke the spread guard. Without this the segment stays
+#      excluded forever on a verdict the catalog no longer supports;
+#   3. the representative flipped away from this segment (it now passes but shouldn't);
+#   4. the representative flipped TO this segment (it is failed as duplicate_audio but
+#      is now the copy to keep).
+# Clauses 3 and 4 need no snapshot column: they compare the stored verdict against the
+# current labels_dupe state directly, and each self-clears after one re-decide, so they
+# never loop. Clause 1 is kept alongside them for symmetry with the other two gates and
+# because dupe_checked is the audit record of "filter.decide has seen labels_dupe".
 
 
 def discover_decide(conn) -> list[tuple]:
@@ -800,6 +820,9 @@ def decide_row(
     lang_label_present: bool = False,
     centroid_cosine: float | None = None,
     speaker_present: bool = False,
+    dupe_is_representative: bool | None = None,
+    dupe_present: bool = False,
+    dupe_group_id: str | None = None,
 ) -> dict:
     """Merges filters_text + filters_acoustic + labels_lang + speakers into the final
     pass/fail_reason. Gate order: text gates first (matches scripts/06_filter.py's
@@ -822,7 +845,17 @@ def decide_row(
     two populations for this pipeline's embedding/clustering setup (only 4/17 known-bad
     segments scored below it; 12/198 known-good segments incorrectly would have). Gating
     deferred pending real calibration once T1 produces more ground truth — see
-    DECISIONS.md 2026-07-25."""
+    DECISIONS.md 2026-07-25.
+
+    T43 (2026-07-26): dupe_is_representative comes from labels_dupe (pipeline/nodes/
+    dedup.py) and DOES gate — it runs dead last, after every other gate, because it is
+    the only gate that can be *wrong about which copy to keep* rather than wrong about
+    quality: dedup.scan already preferred a copy that passes everything else, so by the
+    time this branch is reached the group is known to have a usable representative.
+    False (a non-representative member of a duplicated-audio group) fails as
+    'duplicate_audio'; True passes; None (dedup.scan hasn't scanned this segment, or it
+    is in no duplicate group at all) skips the gate entirely — never fail closed on a
+    missing scan."""
     if not text_pass:
         final_pass, reason = False, text_reason
     elif ac_pass is None:
@@ -838,6 +871,8 @@ def decide_row(
         and (audio_lang_prob or 0.0) >= NON_CANTONESE_AUDIO_PROB_MIN
     ):
         final_pass, reason = False, "other_language_audio"
+    elif dupe_is_representative is False:
+        final_pass, reason = False, "duplicate_audio"
     else:
         final_pass, reason = True, None
 
@@ -859,6 +894,8 @@ def decide_row(
         "audio_lang_prob": audio_lang_prob,
         "speaker_checked": speaker_present,
         "centroid_cosine": centroid_cosine,
+        "dupe_checked": dupe_present,
+        "dupe_group_id": dupe_group_id,
     }
 
 

@@ -28,7 +28,8 @@ Per-node detail beyond the one-liners here is in each node file's module docstri
 | `asr.agreement` | `asr_results` | `asr_agreement` | cross-model char-overlap (punctuation/digit-normalized), active models only |
 | `filter.text` | `asr_agreement` | `filters_text` | length/English-ratio/Mandarin-ratio gates — no audio decode |
 | `filter.acoustic` | `filters_text` (pass only) | `filters_acoustic` | SNR + DNSMOS — CPU worker-subprocess pool |
-| `filter.decide` | both `filters_*` | `filters` | merges into final `pass`/`fail_reason` |
+| `dedup.scan` | `segments`+`asr_agreement` | `labels_dupe` | T43: same normalized ASR text in ≥2 **distinct recordings** *and* duration spread ≤ 0.10 (the "same audio, not a re-read" guard) → keep one copy, mark the rest. Whole-scope recompute, prunes rows whose group dissolved. Feeds `filter.decide`'s `duplicate_audio` gate |
+| `filter.decide` | both `filters_*` (+`labels_lang`/`speakers`/`labels_dupe`) | `filters` | merges into final `pass`/`fail_reason` |
 | `g2p` | `asr_agreement` (verified text) | `g2p` | canto-hk-g2p → Jyutping, regex-validated `^[a-z]+[1-6]$` |
 | `align.chars` | `asr_agreement` + `segments` | `alignments` | Qwen3-ForcedAligner-0.6B-hf per-character timestamps, gold+auto_gold scope only |
 | `pause.plan` | `alignments` | `pause_plan` | classifies mid-sentence punctuation gaps (no_pause/short/long) via frozen `metadata/labels/pause_calibration.json` cutoffs — feeds manifest's `text_pause`/`punct_audit`; see `docs/PAUSE_TOKEN_PUNCTUATION_PLAN.md` |

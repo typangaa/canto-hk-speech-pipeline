@@ -2529,3 +2529,89 @@ running job is unaffected, but `docs/REF_AUDIO_SPEAKER_ID_HANDOFF.md` §6's guid
 stands: rebuilding their v8/v9 base from a new manifest is a Phase-5 fallback knob, worth
 spending only if clone CER lands in the 11–12.5% band. Their own ECAPA cos ≥ 0.70 pair gate
 already defends against our over-merge, which is why none of this was ever a blocker for them.
+
+## 2026-07-26 — T43: duplicate-audio gate (`dedup.scan`), manifest 746,474 → 699,164
+
+**Decision**: Ship a new `dedup.scan` node that groups segments by normalized ASR text across
+**distinct recordings**, keeps the single best copy of each group, and lets `filter.decide`
+exclude the rest as `fail_reason = 'duplicate_audio'`. Two thresholds, both owner-decided:
+`DEDUP_MIN_RECORDINGS = 2` and `DEDUP_MAX_DURATION_SPREAD = 0.10`. Single tier only —
+keep-one, no drop-all tier.
+
+**Alternatives considered**: a new threshold inside `filter.decide` (rejected — every existing
+gate is per-segment and stateless; "repetition" only exists in relation to other segments in
+other recordings, so it needs its own node and sidecar table); tightening the `labels_music`
+gate instead (rejected on measurement — the single worst offender, `spk_000634`'s NBN ad read
+at 4,667 manifest-eligible copies, is a clean voice-over with median `music_prob` 0.078
+against a 0.052 corpus baseline, i.e. invisible to any music gate); K=3 or K=5 (rejected after
+hand-sampling — see below); a second drop-all boilerplate tier (measured and declined by the
+owner — see `pending_task.md` T43's "Rejected alternatives", which also records that `K >= 5`
+as a drop-all rule would have destroyed the last copy of ~926 legitimate news sentences).
+
+### Why K=2, which inverted the expected risk gradient
+
+The intuition was that a low K sweeps in coincidental matches, so an earlier pass in the same
+session recommended K=5. Hand-sampling 22 groups per band falsified it: *both* bands are
+dominated by same-day re-broadcast news, not conversational filler. Measuring duration spread
+then showed why K barely matters — median spread by band is 0.003 (2 rec), 0.007 (3–4),
+0.014 (5–9), 0.061 (10–19), 0.059 (≥20). **The 2-recording band is the tightest-matching of
+all.** Duration agreeing to 0.3% across different recordings is the same file re-broadcast; a
+human re-reading a script never lands that close. False-positive ceiling in the 2-rec band,
+using "spread > 20%" as the proxy for *not* the same audio: 147 of 25,725 removals = **0.57%**,
+and the spread guard then removes exactly those.
+
+### The duration-spread guard is the load-bearing part
+
+Text equality alone would also catch two genuine independent renditions of one sentence — real
+diversity that must not be dropped. Requiring `(max - min) / mean <= 0.10` over a group's
+durations is what turns "same text" into "same audio". Cost: removals 50,487 → 47,529, i.e.
+6%, in exchange for eliminating the entire not-the-same-audio tail. Do not drop it to recover
+the 6%.
+
+### Two implementation details that are correctness, not polish
+
+**1. `choose_representative` must prefer a copy that passes every OTHER gate.** The plan's
+original ranking (highest agreement → highest DNSMOS → lowest id) implicitly assumed this;
+stated explicitly it is the difference between keep-one being lossless and keep-one destroying
+data. If the kept copy fails DNSMOS, the whole group leaves the manifest — the good copies were
+marked non-representative and the representative is excluded anyway. Measured: 892 groups would
+have lost their last usable copy (removals 47,529 → 48,421). Verified post-run: **0** groups
+have an eligible member but an ineligible representative. The eligibility signal deliberately
+counts `fail_reason = 'duplicate_audio'` as *still eligible*, so the choice is a fixed point
+rather than oscillating between runs.
+
+**2. The `filter.decide` re-trigger must be symmetric.** `lang_label_checked` and
+`speaker_checked` need one clause each because `label.suite`/`speaker.cluster` only ever *add*
+labels. `dedup.scan` is a whole-scope **recompute**, so `DECIDE_DISCOVER_SQL` needs four:
+a row landing (the standard case), a row *disappearing* (its group fell below K — without this
+the segment stays excluded forever on a verdict the catalog no longer supports), and the
+representative flipping in either direction. The two flip clauses compare the stored verdict
+against current `labels_dupe` with no snapshot column and self-clear after one re-decide;
+verified live — `discover_decide()` returns 0 immediately after the corpus-wide run.
+
+### Corpus-wide results
+
+`dedup.scan` whole-scope over 1,241,610 segments in **13s**: 69,290 groups, 199,415 member
+rows, 130,125 non-representative (most already failing other gates). `filter.decide` re-decided
+all 1,241,585 rows in **44s**: 47,529 newly excluded as `duplicate_audio`, pass rate 57.7%.
+Manifest **746,474 → 699,164 entries**, **1,689.0h → 1,586.7h**, speakers **6,477 → 6,458**
+(−19 that existed only through duplicate copies). Tiers: gold 197→183, auto_gold
+369,819→336,663, silver 257,926→246,147, bronze 118,532→116,171.
+
+Sanity check before the corpus-wide run, weighted toward the two riskiest places (2-recording
+band, 8–15-character texts): every sampled group was same-day or next-day re-broadcast news
+across different video IDs with durations matching to the centisecond; the ≥20-recording sample
+was 100% boilerplate (SBS podcast idents, app promos, recurring programme-open clips). Zero
+coincidental matches found.
+
+**Reversibility**: nothing is deleted from disk. `filters.dupe_group_id` records which group
+drove each exclusion, so K can be raised and the manifest re-exported without re-scanning. That
+is what justified picking the aggressive end of the measured range.
+
+**Known limitation shipped knowingly**: exact-normalized matching under-collapses groups when
+ASR renders the same utterance differently — one NBN ad occupies ~8 distinct groups because the
+URL is transcribed differently each time. Phase 2 is character n-gram MinHash over group
+representatives; phase 3 is an audio fingerprint, whose design should be merged with T10's
+file-level content hash rather than building two hashers. Also fixes a minor eval leak: 46
+duplicate groups straddled the train/val boundary (53 val segments had their exact audio in
+train).

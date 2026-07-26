@@ -365,12 +365,28 @@ def test_manifest_build_matches_expected_corpus_totals(catalog_conn):
     # MORE speakers from FEWER Stage-1 groups -- that inversion is the fix working, not a
     # regression. Re-verified via a fresh manifest.export per this docstring's own update
     # policy. count/hours/tier distribution again unaffected -- pure speaker_id re-clustering.
-    BASELINE_COUNT = 746474
-    BASELINE_SPEAKERS = 6477
-    BASELINE_GOLD = 197
-    BASELINE_AUTO_GOLD = 369819
-    BASELINE_SILVER = 257926
-    BASELINE_BRONZE = 118532
+    #
+    # ALL BASELINES DROPPED 2026-07-26 (T43, DECISIONS.md 2026-07-26) -- the first
+    # intentional REDUCTION in this docstring's history, and the reason the
+    # "rows should only ever be added" framing above does not apply to the manifest
+    # numbers. The new dedup.scan node found 69,290 groups of segments whose
+    # normalized ASR text repeats across >=2 DISTINCT recordings AND whose durations
+    # agree to within 10% -- i.e. literally the same audio re-broadcast (median
+    # duration spread in the 2-recording band: 0.003), not two renditions of one
+    # sentence. filter.decide now keeps the single best copy of each group and
+    # excludes the other 47,529 as fail_reason = 'duplicate_audio'. Entries
+    # 746,474 -> 699,164 (-47,310; the 219-row difference from 47,529 is duplicates
+    # that were already manifest-ineligible on the g2p/tier gates). Hours
+    # 1,689.0 -> 1,586.7. Speakers 6,477 -> 6,458 (-19 that existed only through
+    # duplicate copies). Nothing was deleted from disk: filters.dupe_group_id records
+    # which group drove each exclusion, so raising DEDUP_MIN_RECORDINGS and
+    # re-exporting restores them without re-scanning.
+    BASELINE_COUNT = 699164
+    BASELINE_SPEAKERS = 6458
+    BASELINE_GOLD = 183
+    BASELINE_AUTO_GOLD = 336663
+    BASELINE_SILVER = 246147
+    BASELINE_BRONZE = 116171
     TIER_DEPLETION_TOLERANCE = 1000
 
     result = run_manifest_build()
