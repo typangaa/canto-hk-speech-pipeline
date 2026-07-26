@@ -53,7 +53,8 @@ def test_stage1_tag_grouping_ignores_cosine_distance():
     ]) + rng.normal(scale=0.001, size=(3, 3)))
     recording_keys = ["rthk/rec1"] * 3
     speaker_tags = ["SPEAKER_00", "SPEAKER_00", "SPEAKER_01"]
-    group_id, group_rk = stage1_within_recording(emb, recording_keys, speaker_tags)
+    group_id, group_rk, group_tagged = stage1_within_recording(
+        emb, recording_keys, speaker_tags)
     assert group_id[0] == group_id[1]
     assert group_id[2] != group_id[0]
     assert group_rk == ["rthk/rec1", "rthk/rec1"]
@@ -68,7 +69,8 @@ def test_stage1_untagged_synthetic_two_voice_recording_splits_in_two():
     emb = np.vstack([a, b])
     recording_keys = ["podcast/recA"] * 10
     speaker_tags = [None] * 10
-    group_id, group_rk = stage1_within_recording(emb, recording_keys, speaker_tags)
+    group_id, group_rk, group_tagged = stage1_within_recording(
+        emb, recording_keys, speaker_tags)
     assert len(set(group_id[:5])) == 1
     assert len(set(group_id[5:])) == 1
     assert group_id[0] != group_id[5]
@@ -81,7 +83,8 @@ def test_stage1_untagged_single_voice_recording_stays_one_group():
     emb = _norm(np.tile([1.0, 0.0, 0.0], (4, 1)) + rng.normal(scale=0.005, size=(4, 3)))
     recording_keys = ["rthk/rec2"] * 4
     speaker_tags = [None] * 4
-    group_id, group_rk = stage1_within_recording(emb, recording_keys, speaker_tags)
+    group_id, group_rk, group_tagged = stage1_within_recording(
+        emb, recording_keys, speaker_tags)
     assert len(set(group_id)) == 1
     assert group_rk == ["rthk/rec2"]
 
@@ -96,7 +99,8 @@ def test_stage1_partial_tag_coverage_untagged_falls_through_to_1b():
     emb = np.vstack([tagged, untagged])
     recording_keys = ["youtube/recX"] * 4
     speaker_tags = ["SPEAKER_00", "SPEAKER_00", None, None]
-    group_id, group_rk = stage1_within_recording(emb, recording_keys, speaker_tags)
+    group_id, group_rk, group_tagged = stage1_within_recording(
+        emb, recording_keys, speaker_tags)
     assert group_id[0] == group_id[1]
     assert group_id[2] == group_id[3]
     assert group_id[0] != group_id[2]
@@ -113,7 +117,8 @@ def test_stage1_groups_are_globally_unique_across_recordings():
     emb = np.vstack([a, b])
     recording_keys = ["rthk/recA"] * 3 + ["rthk/recB"] * 3
     speaker_tags = [None] * 6
-    group_id, group_rk = stage1_within_recording(emb, recording_keys, speaker_tags)
+    group_id, group_rk, group_tagged = stage1_within_recording(
+        emb, recording_keys, speaker_tags)
     assert group_id[0] != group_id[3]
     assert group_rk[group_id[0]] == "rthk/recA"
     assert group_rk[group_id[3]] == "rthk/recB"
@@ -254,6 +259,101 @@ def test_stage2_falls_back_to_per_source_plus_cross_source_link(monkeypatch):
     assert labels[1] != labels[3]  # B must not get swept into A/A2/C's cluster either
 
 
+# ---------------------------------------------------------------------------
+# T40 (2026-07-26) -- two calibration spaces, and cannot-link scoped to 1a only
+# ---------------------------------------------------------------------------
+
+def test_calibration_v2_exposes_two_distinct_thresholds():
+    """v1 used ONE constant for two different comparison spaces (segment
+    pairwise vs pooled group centroid). Measured at both levels, that single
+    value was simultaneously too strict for Stage 1b and too loose for Stage
+    2. v2 splits it -- so the two must be genuinely different, and Stage 2
+    must be the STRICTER (smaller distance) of the two."""
+    assert speaker.SPEAKER_CALIBRATION_VERSION >= 2
+    assert speaker.STAGE1_SPLIT_COSINE != speaker.STAGE2_MERGE_COSINE
+    assert speaker.STAGE2_DISTANCE_THRESHOLD < speaker.STAGE1_DISTANCE_THRESHOLD
+    assert not hasattr(speaker, "STAGE_MERGE_COSINE")
+    assert not hasattr(speaker, "STAGE_DISTANCE_THRESHOLD")
+
+
+def test_stage1_reports_which_groups_are_tag_derived():
+    """group_tagged is what scopes the cannot-link constraint -- 1a groups
+    (real diarization tag) are constrained, 1b groups (ordinary clustering)
+    are not."""
+    rng = np.random.default_rng(0)
+    tagged = _norm(np.tile([1.0, 0.0, 0.0], (2, 1)) + rng.normal(scale=0.005, size=(2, 3)))
+    untagged = _norm(np.tile([0.0, 1.0, 0.0], (2, 1)) + rng.normal(scale=0.005, size=(2, 3)))
+    emb = np.vstack([tagged, untagged])
+    group_id, group_rk, group_tagged = stage1_within_recording(
+        emb, ["youtube/recX"] * 4, ["SPEAKER_00", "SPEAKER_00", None, None])
+    assert group_tagged.dtype == bool
+    assert len(group_tagged) == len(group_rk) == 2
+    assert bool(group_tagged[group_id[0]]) is True    # 1a
+    assert bool(group_tagged[group_id[2]]) is False   # 1b
+
+
+def test_stage2_untagged_same_recording_groups_may_remerge():
+    """THE T40 FIX. Two Stage-1b groups from the same recording were split by
+    ordinary cosine clustering, not by diarization -- that is not evidence of
+    two people, so Stage 2 must be free to put them back together. Before
+    T40 the cannot-link constraint made this split permanent, which is the
+    mechanism behind the residual over-split T39 Phase 2 left open."""
+    pooled = _norm(np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]))  # identical
+    group_rk = ["podcast/recA", "podcast/recA"]
+    labels = stage2_global_link(pooled, group_rk, np.array([False, False]))
+    assert labels[0] == labels[1]
+
+
+def test_stage2_tagged_same_recording_groups_still_cannot_merge():
+    """The other half of the T40 fix: for 1a groups the constraint's premise
+    still holds (diarization asserted two different people), so identical
+    centroids must STILL be kept apart. Relaxing 1b must not relax 1a."""
+    pooled = _norm(np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]))
+    group_rk = ["rthk/recA", "rthk/recA"]
+    labels = stage2_global_link(pooled, group_rk, np.array([True, True]))
+    assert labels[0] != labels[1]
+
+
+def test_stage2_mixed_tagged_and_untagged_in_one_recording():
+    """A partially-tagged recording (plan doc §4.3): the tagged group is
+    constrained, the untagged one is not. The untagged group is free to join
+    the tagged one -- diarization never said they were different people, it
+    just never labelled the second one at all."""
+    pooled = _norm(np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]))
+    group_rk = ["rthk/recA", "rthk/recA"]
+    labels = stage2_global_link(pooled, group_rk, np.array([True, False]))
+    assert labels[0] == labels[1]
+
+
+def test_enforce_cannot_link_none_entries_are_unconstrained():
+    """None (an unconstrained 1b group) maps to the empty set, which never
+    overlaps anything -- including another None."""
+    from pipeline.nodes.speaker import _enforce_cannot_link
+
+    out = _enforce_cannot_link(np.array([0, 0]), [None, None])
+    assert out[0] == out[1]
+    # ...but a real key still splits against an identical real key.
+    out2 = _enforce_cannot_link(np.array([0, 0]), ["rthk/recA", "rthk/recA"])
+    assert out2[0] != out2[1]
+
+
+def test_stage2_fallback_rolls_up_only_constrained_keys(monkeypatch):
+    """In the STAGE2_MAX_GROUPS_EXACT fallback, a per-source cluster's
+    rolled-up keyset must contain only CONSTRAINED (1a) recording_keys.
+    Rolling up an unconstrained 1b key would resurrect exactly the permanent
+    over-split the constraint scoping was introduced to remove."""
+    monkeypatch.setattr(speaker, "STAGE2_MAX_GROUPS_EXACT", 3)
+    pooled = _norm(np.array([
+        [1.0, 0.0, 0.0],    # podcast 1b group, recA
+        [1.0, 0.0, 0.0],    # podcast 1b group, recA -- same recording, unconstrained
+        [1.0, 0.0, 0.0],    # podcast 1b group, recB -- same voice
+        [0.99, 0.01, 0.0],  # youtube 1b group -- same voice, different source
+    ]))
+    group_rk = ["podcast/recA", "podcast/recA", "podcast/recB", "youtube/recX"]
+    labels = stage2_global_link(pooled, group_rk, np.zeros(4, dtype=bool))
+    assert len(set(labels.tolist())) == 1
+
+
 def test_exact_cannot_link_cluster_raises_over_the_cap(monkeypatch):
     monkeypatch.setattr(speaker, "STAGE2_MAX_GROUPS_EXACT", 2)
     pooled = _norm(np.eye(3))
@@ -314,7 +414,7 @@ def test_run_speaker_cluster_writes_centroid_cosine(scratch_conn):
             [seg_id, vec.tolist()],
         )
 
-    result = asyncio.run(run_speaker_cluster(conn=conn, threshold=0.25))
+    result = asyncio.run(run_speaker_cluster(conn=conn, stage1_threshold=0.25, stage2_threshold=0.25))
     assert result["total_segments"] == 6
 
     rows = conn.execute(
@@ -349,7 +449,7 @@ def test_run_speaker_cluster_backfills_recording_key_and_links_across_recordings
             [seg_id, vec.tolist()],
         )
 
-    asyncio.run(run_speaker_cluster(conn=conn, threshold=0.25))
+    asyncio.run(run_speaker_cluster(conn=conn, stage1_threshold=0.25, stage2_threshold=0.25))
     rows = conn.execute(
         "SELECT id, speaker_id FROM speakers ORDER BY id"
     ).fetchall()

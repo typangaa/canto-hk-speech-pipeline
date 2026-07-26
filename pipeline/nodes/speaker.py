@@ -66,6 +66,11 @@ Design decisions and rationale
     lands in one speaker_id. ``sources=`` still restricts which segments are
     loaded (e.g. a single-source pilot), it just no longer creates a
     clustering boundary between sources both present in scope.
+    T40 (2026-07-26) then split the single calibrated threshold in two,
+    because Stage 1b and Stage 2 compare in different spaces (segments vs
+    pooled group centroids), and narrowed the cannot-link constraint to
+    path-1a groups only — see STAGE1_SPLIT_COSINE/STAGE2_MERGE_COSINE and
+    stage1_within_recording's docstring.
 
 (d) Golden-parity note
     Because speaker.embed writes exactly the same sidecar files (same path
@@ -643,7 +648,8 @@ def _load_speaker_calibration(path: Path = SPEAKER_CALIBRATION_PATH) -> dict:
     if not path.exists():
         raise FileNotFoundError(
             f"speaker_calibration.json not found at {path} -- T39 Phase 2's frozen "
-            f"stage_merge_cosine/centroid_audit_cosine constants are required, see "
+            f"stage1_split_cosine/stage2_merge_cosine/centroid_audit_cosine constants "
+            f"are required, see "
             f"docs/SPEAKER_RECLUSTER_PLAN.md §3"
         )
     with open(path, encoding="utf-8") as fh:
@@ -651,18 +657,30 @@ def _load_speaker_calibration(path: Path = SPEAKER_CALIBRATION_PATH) -> dict:
 
 
 _SPK_CALIBRATION = _load_speaker_calibration()
-STAGE_MERGE_COSINE: float = _SPK_CALIBRATION["stage_merge_cosine"]
+# T40 (2026-07-26): v1 used ONE constant for two different comparison spaces.
+# Stage 1b compares individual segment embeddings; Stage 2 compares POOLED
+# GROUP CENTROIDS, where averaging ~N segments shrinks within-speaker noise and
+# moves the whole genuine/impostor curve. Measured on the same trial set, the
+# single v1 value (0.55) was simultaneously too STRICT for Stage 1b (segment
+# FRR 10.66% -- fragmenting untagged recordings) and too LOOSE for Stage 2
+# (group FAR 8.57% vs the ~1% the design intent called for -- merge-biased,
+# the opposite of what the plan doc specified). Two spaces, two constants.
+# See metadata/labels/speaker_calibration.json's `supersedes` block.
+STAGE1_SPLIT_COSINE: float = _SPK_CALIBRATION["stage1_split_cosine"]
+STAGE2_MERGE_COSINE: float = _SPK_CALIBRATION["stage2_merge_cosine"]
 CENTROID_AUDIT_COSINE: float = _SPK_CALIBRATION["centroid_audit_cosine"]
 SPEAKER_CALIBRATION_VERSION: int = _SPK_CALIBRATION["version"]
 # AgglomerativeClustering wants a distance, not a similarity.
-STAGE_DISTANCE_THRESHOLD: float = round(1.0 - STAGE_MERGE_COSINE, 10)  # 0.45
+STAGE1_DISTANCE_THRESHOLD: float = round(1.0 - STAGE1_SPLIT_COSINE, 10)  # 0.541
+STAGE2_DISTANCE_THRESHOLD: float = round(1.0 - STAGE2_MERGE_COSINE, 10)  # 0.312
 
 # Stage 0 centroid-quality pre-filter (plan doc §5 Stage 0): a segment failing
 # pregate (SNR/DNSMOS) or sitting at the short end of the 3-20s duration range
 # doesn't get to pollute the pooled centroid its group is measured against --
 # it is still assigned to that group's cluster afterward, same as every other
 # member. This cutoff is a plain judgment call (closer to the 3s floor than
-# the 20s ceiling), not a calibrated constant -- unlike STAGE_MERGE_COSINE it
+# the 20s ceiling), not a calibrated constant -- unlike the two stage
+# thresholds it
 # carries no trial-set backing and can be adjusted freely without a re-run.
 CENTROID_QUALITY_MIN_DURATION_SEC = 5.0
 
@@ -720,8 +738,8 @@ def stage1_within_recording(
     emb_norm: np.ndarray,
     recording_keys: list[str],
     speaker_tags: list[str | None],
-    threshold: float = STAGE_DISTANCE_THRESHOLD,
-) -> tuple[np.ndarray, list[str]]:
+    threshold: float = STAGE1_DISTANCE_THRESHOLD,
+) -> tuple[np.ndarray, list[str], np.ndarray]:
     """Stage 1 (plan doc §5): assign each segment to a recording-scoped group.
 
     1a -- segments carrying a real `segment_turns.speaker_tag` within a
@@ -742,16 +760,30 @@ def stage1_within_recording(
 
     Returns
     -------
-    (group_id, group_recording_key): group_id is an int array of shape (N,),
-    globally unique across every recording in scope. group_recording_key[g]
-    is the recording_key every member of group g belongs to -- Stage 2's
-    cannot-link constraint keys off this.
+    (group_id, group_recording_key, group_tagged):
+    group_id is an int array of shape (N,), globally unique across every
+    recording in scope. group_recording_key[g] is the recording_key every
+    member of group g belongs to. group_tagged[g] is True iff group g came
+    from path 1a (a real diarization tag).
+
+    group_tagged is what scopes Stage 2's cannot-link constraint (T40,
+    2026-07-26). The constraint's justification is "diarization proved these
+    are different people" -- which holds for 1a and NOT for 1b, where the
+    split came out of the very same cosine metric Stage 2 is about to apply.
+    Applying it to 1b output is circular, and worse, permanent: two 1b groups
+    of the SAME person in one recording could never be re-merged by Stage 2,
+    which is the mechanism behind the residual over-split T39 Phase 2 left
+    open (1.87x, plan doc §6). Untagged recordings are 69.4% of the corpus,
+    so this is not an edge case; measured 2026-07-26, untagged recordings
+    ended up with a median of 8 distinct speaker_ids each (p90 28, max 119)
+    against a median of 4 for tagged ones.
     """
     from sklearn.cluster import AgglomerativeClustering
 
     n = len(emb_norm)
     group_id = np.empty(n, dtype=np.int64)
     group_recording_key: list[str] = []
+    group_tagged: list[bool] = []
     next_group = 0
 
     rec_to_idx: dict[str, list[int]] = {}
@@ -770,6 +802,7 @@ def stage1_within_recording(
                 if tag not in tag_to_group:
                     tag_to_group[tag] = next_group
                     group_recording_key.append(rk)
+                    group_tagged.append(True)
                     next_group += 1
                 group_id[idxs[local_i]] = tag_to_group[tag]
 
@@ -787,10 +820,11 @@ def stage1_within_recording(
             ).fit_predict(emb_norm[untagged_idx])
         for c in np.unique(local_labels):
             group_recording_key.append(rk)
+            group_tagged.append(False)
             group_id[untagged_idx[local_labels == c]] = next_group
             next_group += 1
 
-    return group_id, group_recording_key
+    return group_id, group_recording_key, np.asarray(group_tagged, dtype=bool)
 
 
 def pooled_centroids(
@@ -856,19 +890,33 @@ def _enforce_cannot_link(
     cluster's label; every other conflicting entry is split off into its own
     fresh singleton label.
 
-    `group_recording_key` entries are either a plain str (the common case: a
-    raw Stage-1 group belongs to exactly one recording) or a
-    set/frozenset[str] -- the STAGE2_MAX_GROUPS_EXACT fallback's cross-source
-    pass calls this on entries that are themselves per-source CLUSTERS, each
-    carrying every recording_key its member groups came from. Set-overlap
-    (not equality) is what makes the constraint transitive through that
-    rollup: two per-source clusters must never merge if ANY recording
-    contributed a group to both -- checking only "is this the same single
-    key" would silently let that violation back in (a per-source cluster's
-    representative key is just one of potentially many it carries).
+    `group_recording_key` entries are one of three things:
+      * a plain str -- a raw Stage-1 group that IS constrained (path 1a: a
+        real diarization tag proved it distinct from its recording-mates);
+      * ``None`` -- a raw Stage-1 group that is NOT constrained (path 1b:
+        the split came from ordinary cosine clustering, which is not evidence
+        of two people; see stage1_within_recording's docstring for why
+        constraining these was actively harmful);
+      * a set/frozenset[str] -- the STAGE2_MAX_GROUPS_EXACT fallback's
+        cross-source pass calls this on entries that are themselves
+        per-source CLUSTERS, each carrying every CONSTRAINED recording_key
+        its member groups came from (possibly empty, if no member was 1a).
+
+    Set-overlap (not equality) is what makes the constraint transitive
+    through that rollup: two per-source clusters must never merge if ANY
+    recording contributed a constrained group to both -- checking only "is
+    this the same single key" would silently let that violation back in (a
+    per-source cluster's representative key is just one of potentially many
+    it carries). ``None`` maps to the empty set, which never overlaps
+    anything, so unconstrained groups simply never trigger a split.
     """
     labels = np.asarray(labels, dtype=np.int64).copy()
-    keysets = [k if isinstance(k, (set, frozenset)) else {k} for k in group_recording_key]
+    keysets = [
+        frozenset()
+        if k is None
+        else (frozenset(k) if isinstance(k, (set, frozenset)) else frozenset({k}))
+        for k in group_recording_key
+    ]
     next_label = int(labels.max()) + 1 if len(labels) else 0
     seen: dict[int, list[set]] = {}
     for g in range(len(labels)):
@@ -916,15 +964,16 @@ def _exact_cannot_link_cluster(
     function's post-process pass is what makes the constraint exact regardless
     of what the raw pre-masking below did or didn't catch.
 
-    `group_recording_key` entries are either a plain str (every direct call
-    site: a raw Stage-1 group belongs to exactly one recording -- pre-masking
-    below is a fast vectorized equality check) or a set/frozenset[str] (the
-    STAGE2_MAX_GROUPS_EXACT fallback's cross-source pass, where each entry is
-    itself a per-source CLUSTER carrying every recording_key its members came
-    from -- pre-masking is skipped for this case, since the O(G^2) vectorized
-    equality trick doesn't generalize to set-overlap cheaply; correctness
-    still holds because _enforce_cannot_link's post-process below is exact
-    regardless of whether pre-masking ran).
+    `group_recording_key` entries are str / None / set-of-str, exactly as
+    documented on _enforce_cannot_link. Pre-masking below is a fast vectorized
+    equality check that only applies when no entry is a set (i.e. the direct
+    Stage-2 call sites); ``None`` entries get a per-index sentinel so they
+    never compare equal to anything, including each other. The
+    STAGE2_MAX_GROUPS_EXACT fallback's cross-source pass passes sets, where
+    the O(G^2) vectorized equality trick doesn't generalize to set-overlap
+    cheaply -- pre-masking is skipped there. Correctness holds either way,
+    because _enforce_cannot_link's post-process below is exact regardless of
+    whether pre-masking ran.
 
     Raises MemoryError with a clear message if `pooled` itself still exceeds
     the safe cap -- fail loudly and immediately, not via the OS OOM killer
@@ -947,8 +996,13 @@ def _exact_cannot_link_cluster(
 
     dist = 1.0 - (pooled @ pooled.T)
     np.clip(dist, 0.0, 2.0, out=dist)
-    if group_recording_key and isinstance(group_recording_key[0], str):
-        rk = np.asarray(group_recording_key)
+    if not any(isinstance(k, (set, frozenset)) for k in group_recording_key):
+        # Per-index sentinel for unconstrained (1b) groups: distinct from every
+        # real recording_key AND from each other, so `==` never fires for them.
+        rk = np.asarray([
+            k if isinstance(k, str) else f"\x00unconstrained{i}"
+            for i, k in enumerate(group_recording_key)
+        ])
         same_recording = rk[:, None] == rk[None, :]
         np.fill_diagonal(same_recording, False)
         dist[same_recording] = 2.0
@@ -966,7 +1020,8 @@ def _exact_cannot_link_cluster(
 def stage2_global_link(
     pooled: np.ndarray,
     group_recording_key: list[str],
-    threshold: float = STAGE_DISTANCE_THRESHOLD,
+    group_tagged: np.ndarray | None = None,
+    threshold: float = STAGE2_DISTANCE_THRESHOLD,
 ) -> np.ndarray:
     """Stage 2 (plan doc §5): exact agglomerative linking of every Stage-1
     group's pooled centroid, across every source in scope (no per-source
@@ -988,13 +1043,29 @@ def stage2_global_link(
     be allowed to quietly re-merge here just because their pooled centroids
     happen to coincide; _enforce_cannot_link's set-overlap check (not simple
     equality) is what keeps that constraint transitive through the rollup.
+
+    `group_recording_key` is always the plain recording_key per group -- it is
+    what partitions groups by source in the fallback path, so it must stay
+    non-null for every group. `group_tagged` (T40) says which of those keys
+    actually CONSTRAIN: only path-1a groups carry diarization's evidence that
+    they are a different person from their recording-mates, so only they get a
+    cannot-link key. Passing None for `group_tagged` treats every group as
+    constrained, which is the pre-T40 behaviour and is what synthetic tests
+    that predate the split still expect.
     """
     n_groups = len(pooled)
     if n_groups < 2:
         return np.zeros(n_groups, dtype=int)
 
+    if group_tagged is None:
+        cannot_link_keys: list = list(group_recording_key)
+    else:
+        cannot_link_keys = [
+            rk if bool(t) else None for rk, t in zip(group_recording_key, group_tagged)
+        ]
+
     if n_groups <= STAGE2_MAX_GROUPS_EXACT:
-        return _exact_cannot_link_cluster(pooled, group_recording_key, threshold)
+        return _exact_cannot_link_cluster(pooled, cannot_link_keys, threshold)
 
     log.info(
         f"speaker.cluster: Stage 2 -- {n_groups} groups exceeds "
@@ -1013,9 +1084,9 @@ def stage2_global_link(
     for source in np.unique(sources):
         idx = np.nonzero(sources == source)[0]
         sub_pooled = pooled[idx]
-        sub_rk = [group_recording_key[i] for i in idx]
+        sub_keys = [cannot_link_keys[i] for i in idx]
         log.info(f"speaker.cluster: Stage 2 per-source pass -- {source}: {len(idx)} groups")
-        local_labels = _exact_cannot_link_cluster(sub_pooled, sub_rk, threshold)
+        local_labels = _exact_cannot_link_cluster(sub_pooled, sub_keys, threshold)
         n_local = int(local_labels.max()) + 1 if len(local_labels) else 0
         for local_c in range(n_local):
             member = idx[local_labels == local_c]
@@ -1024,7 +1095,14 @@ def stage2_global_link(
             cluster_centroids.append(
                 normalize(sub_pooled[local_labels == local_c].mean(axis=0, keepdims=True))[0]
             )
-            cluster_keysets.append(frozenset(group_recording_key[i] for i in member))
+            # Only CONSTRAINED keys roll up -- an unconstrained (1b) member
+            # contributes nothing to the cross-source cannot-link check, so a
+            # cluster made purely of 1b groups carries an empty set.
+            cluster_keysets.append(
+                frozenset(
+                    k for k in (cannot_link_keys[i] for i in member) if k is not None
+                )
+            )
 
     log.info(
         f"speaker.cluster: Stage 2 cross-source pass -- linking {len(cluster_centroids)} "
@@ -1053,7 +1131,8 @@ def _load_npy(args: tuple[str, str]) -> tuple[str, str, np.ndarray | None]:
 async def run_speaker_cluster(
     *,
     conn=None,
-    threshold: float = STAGE_DISTANCE_THRESHOLD,
+    stage1_threshold: float = STAGE1_DISTANCE_THRESHOLD,
+    stage2_threshold: float = STAGE2_DISTANCE_THRESHOLD,
     sources: list[str] | None = None,
     limit: int | None = None,
 ) -> dict:
@@ -1084,11 +1163,17 @@ async def run_speaker_cluster(
         running alongside other nodes under `pipe run-many` (see filter.py's
         run_filter_acoustic docstring for the rationale). Defaults to a fresh
         self-managed connect() for standalone `pipe run speaker.cluster` usage.
-    threshold:
-        Agglomerative clustering cosine-distance threshold, used identically
-        by both Stage 1b and Stage 2. Defaults to the frozen
-        STAGE_DISTANCE_THRESHOLD (metadata/labels/speaker_calibration.json) --
-        override only for tests against synthetic, non-calibrated vectors.
+    stage1_threshold:
+        Cosine-distance threshold for Stage 1b's within-recording clustering
+        of UNTAGGED segments (segment-to-segment space). Defaults to the
+        frozen STAGE1_DISTANCE_THRESHOLD.
+    stage2_threshold:
+        Cosine-distance threshold for Stage 2's global linking of pooled
+        group centroids (group-centroid space -- a different curve, hence a
+        separate constant, see T40 / speaker_calibration.json v2). Defaults
+        to the frozen STAGE2_DISTANCE_THRESHOLD.
+        Override either only for tests against synthetic, non-calibrated
+        vectors.
     sources:
         Optional allow-list of source names -- scopes which segments load
         into the whole Stage 1+2 pipeline (e.g. the rthk-only pilot).
@@ -1197,13 +1282,16 @@ async def run_speaker_cluster(
     # pending_task.md's T15 entry for the full story.
     log.info(f"speaker.cluster: Stage 1 -- within-recording grouping over {len(seg_ids)} segments ...")
     t_stage1 = time.time()
-    group_id, group_recording_key = stage1_within_recording(
-        emb_norm, recording_keys, speaker_tags, threshold=threshold,
+    group_id, group_recording_key, group_tagged = stage1_within_recording(
+        emb_norm, recording_keys, speaker_tags, threshold=stage1_threshold,
     )
     n_groups = len(group_recording_key)
+    n_tagged = int(group_tagged.sum())
     log.info(
         f"speaker.cluster: Stage 1 done -- {len(seg_ids)} segments -> "
-        f"{n_groups} recording-speaker groups ({time.time() - t_stage1:.0f}s)"
+        f"{n_groups} recording-speaker groups ({n_tagged} tagged/1a and "
+        f"cannot-link-constrained, {n_groups - n_tagged} untagged/1b and "
+        f"unconstrained) ({time.time() - t_stage1:.0f}s)"
     )
 
     log.info("speaker.cluster: pooling Stage-0-quality-filtered group centroids ...")
@@ -1211,7 +1299,9 @@ async def run_speaker_cluster(
 
     log.info(f"speaker.cluster: Stage 2 -- global cross-source linking over {n_groups} groups ...")
     t_stage2 = time.time()
-    global_group_label = stage2_global_link(pooled, group_recording_key, threshold=threshold)
+    global_group_label = stage2_global_link(
+        pooled, group_recording_key, group_tagged, threshold=stage2_threshold,
+    )
     n_clusters = int(len(set(global_group_label.tolist())))
     log.info(
         f"speaker.cluster: Stage 2 done -- {n_groups} groups -> "

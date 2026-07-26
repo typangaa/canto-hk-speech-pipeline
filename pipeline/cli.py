@@ -489,8 +489,10 @@ async def _run_many_adapt_speaker_cluster(args: argparse.Namespace, conn) -> dic
     from pipeline.nodes.speaker import run_speaker_cluster
     sources = [s.strip() for s in args.sources.split(",")] if args.sources else None
     kwargs = {"conn": conn, "sources": sources, "limit": args.limit}
-    if args.threshold is not None:
-        kwargs["threshold"] = args.threshold
+    if args.stage1_threshold is not None:
+        kwargs["stage1_threshold"] = args.stage1_threshold
+    if args.stage2_threshold is not None:
+        kwargs["stage2_threshold"] = args.stage2_threshold
     return await run_speaker_cluster(**kwargs)
 
 
@@ -1035,8 +1037,10 @@ def cmd_run_speaker_cluster(args: argparse.Namespace) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     sources = [s.strip() for s in args.sources.split(",")] if args.sources else None
     kwargs = {"sources": sources, "limit": args.limit}
-    if args.threshold is not None:
-        kwargs["threshold"] = args.threshold
+    if args.stage1_threshold is not None:
+        kwargs["stage1_threshold"] = args.stage1_threshold
+    if args.stage2_threshold is not None:
+        kwargs["stage2_threshold"] = args.stage2_threshold
     result = asyncio.run(run_speaker_cluster(**kwargs))
     print(f"\nDone: {result}")
     return 0
@@ -1340,10 +1344,15 @@ def main() -> int:
                                        "re-queue rows whose sidecar is missing (e.g. orphaned by "
                                        "the filtered/ tree retirement) -- slower, opt-in repair pass")
     p_run_spk_embed.set_defaults(func=cmd_run_speaker_embed)
-    p_run_spk_cluster = run_sub.add_parser("speaker.cluster", help="T39 Phase 2: two-stage speaker clustering (CPU, whole-scope recompute)")
-    p_run_spk_cluster.add_argument("--threshold", type=float, default=None,
-                                    help="override the frozen speaker_calibration.json distance threshold "
-                                         "(default: None, uses the calibrated value -- only override for testing)")
+    p_run_spk_cluster = run_sub.add_parser("speaker.cluster", help="two-stage speaker clustering (CPU, whole-scope recompute); T39 Phase 2 + T40 two-space calibration")
+    p_run_spk_cluster.add_argument("--stage1-threshold", type=float, default=None,
+                                    help="override Stage 1b's within-recording cosine-DISTANCE threshold "
+                                         "(default: None, uses speaker_calibration.json's stage1_split_cosine "
+                                         "-- only override for testing)")
+    p_run_spk_cluster.add_argument("--stage2-threshold", type=float, default=None,
+                                    help="override Stage 2's group-centroid cosine-DISTANCE threshold "
+                                         "(default: None, uses speaker_calibration.json's stage2_merge_cosine "
+                                         "-- only override for testing)")
     p_run_spk_cluster.add_argument("--sources", default=None,
                                     help="comma-separated source allow-list (default: all sources)")
     p_run_spk_cluster.add_argument("--limit", type=int, default=None,

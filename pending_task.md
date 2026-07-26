@@ -107,7 +107,52 @@ Source: round-2 post-execution review of `docs/archive/PIPELINE_REVIEW_2026-07-1
 
 ## 🟠 Tier 2 — functional gaps, close before P6
 
-(none currently — T23 done 2026-07-18, see Done section)
+### T41. Speaker over-merge: the extreme tail survives threshold calibration (found 2026-07-26)
+- **What**: T40 fixed the *bulk* of cross-recording over-merge (speakers containing an entire
+  sub-program below the same-speaker bar: 68 → 2). It did **not** fix the tail. After T40,
+  **22 `speaker_id`s still span more than 500 distinct recordings, the largest covering
+  2,189**; max distinct programs under one `speaker_id` actually rose slightly, 667 → 694.
+- **Why a threshold can't fix it**: this is average-linkage **chaining**, a different
+  mechanism from the operating point. Stage 2 now runs at a measured FAR of 0.99%, but ~1% of
+  a ~2.5-billion-pair space is still a large absolute number of false accepts available to
+  chain a cluster through, one merge at a time. The `STAGE2_MAX_GROUPS_EXACT` fallback's
+  two-level (per-source → cross-source) rollup adds its own approximation on top. Raising the
+  threshold further would buy tail suppression at a steep over-split cost (the measured curve:
+  FAR 0.1% costs FRR 4.39%, roughly double 0.688's).
+- **Candidate fixes** (structural, pick after measuring — not yet decided):
+  1. A cluster-size / recording-count cap that re-splits any cluster past it (cheap, blunt).
+  2. A second pass that re-clusters over-large clusters at a stricter local threshold
+     (targeted; only touches the tail).
+  3. Genuinely global Stage 2 instead of per-source-then-link — needs the memory problem
+     solved first (100,028 groups × float64 ≈ 170GB vs 166GB available; see
+     `STAGE2_MAX_GROUPS_EXACT`).
+  4. Switch linkage from `average` to something chaining-resistant (`complete`), then
+     re-derive the operating point — the current constant would not transfer.
+- **How to measure**: `pipeline/tools/speaker_calibration_probe.py` for the operating point;
+  the tail metrics above are plain catalog queries (recordings-per-speaker,
+  programs-per-speaker, per-program mean `centroid_cosine` within a speaker).
+- **Impact if left**: bounded. canto-tts applies its own ECAPA cos ≥ 0.70 gate when building
+  pairs, so an over-merged `speaker_id` costs them candidate-pool purity rather than poisoning
+  training directly (`docs/REF_AUDIO_SPEAKER_ID_HANDOFF.md` §6). Not a blocker; a real defect.
+- **Depends on**: nothing. Full context in `DECISIONS.md` 2026-07-26 (T40).
+
+### T42. Stage 1b still fragments untagged recordings (found 2026-07-26)
+- **What**: T40's looser Stage-1b threshold improved this (distinct `speaker_id` per untagged
+  recording, p50/p90/max: 8/28/119 → 7/23/50) but did not solve it. **A median of 7 distinct
+  `speaker_id`s per untagged podcast episode is still implausible** — most episodes have 1–3
+  speakers. 69.4% of the corpus is untagged, so this is the dominant over-split driver.
+- **Root suspicion, unverified**: Stage 1b runs `AgglomerativeClustering` over *raw segment*
+  embeddings, where EER is 5.92% — an order of magnitude noisier than the pooled group space
+  (1.95%). A per-recording pass is exactly where pooling can't help, because there is nothing
+  to pool yet. Options worth measuring: run diarization over the untagged recordings so they
+  take path 1a instead (expensive but principled — it is the only path that produces real
+  evidence), or a two-round 1b (cluster, pool, re-cluster the pooled sub-centroids).
+- **Note**: the "261 single-tag recordings → ratio 1.000" figure in `DECISIONS.md` 2026-07-26
+  is **not** evidence against this — those 261 recordings are 100% tagged, so the result is
+  structural. There is currently *no* ground truth measuring 1b over-split directly.
+- **Depends on**: nothing. Related to [[T41]] only in that both move `speaker_id` quality.
+
+(T23 done 2026-07-18, see Done section)
 
 ---
 
@@ -293,6 +338,34 @@ the prior 2026-07-17 update; see Done section for what actually landed and when.
 ## Done
 
 > Entries dated 2026-07-16 and earlier rotated out to `DECISIONS.md` (2026-07-19 cleanup pass) to keep this file to the recent working window — same rotation `PROGRESS.md` uses. Full history is in `DECISIONS.md`, chronological, nothing lost.
+
+### T40. Speaker calibration split into two spaces + cannot-link scoped to 1a — done 2026-07-26
+- **What**: full write-up `DECISIONS.md` 2026-07-26 — read that, this is a summary. A
+  live-catalog audit (prompted by an owner "what's the next phase?" request, with Tier 1/2
+  empty and the DAG fully drained) found cross-recording **over-merge**, which T39 Phase 2
+  had never measured at all. Root cause: T39 froze ONE constant (0.55) measured on
+  segment-to-segment cosine, then applied it to both Stage 1b (segment space — correct) and
+  Stage 2 (pooled-group-centroid space — a different curve). Re-measured at both levels, 0.55
+  was simultaneously **too strict** for 1b (FRR 10.70%) and **8.5× too loose** for Stage 2
+  (FAR 8.57% against the plan doc's own stated ~1% purity-biased intent, with the bias
+  inverted). Second defect: cannot-link was binding path-1b splits, which are clustering
+  output rather than diarization evidence — circular, and it made those splits permanent.
+- **Shipped**: calibration **v1 → v2** (`stage1_split_cosine=0.459` + `stage2_merge_cosine=0.688`
+  replacing `stage_merge_cosine=0.55`); cannot-link scoped to path-1a groups only;
+  `--stage1-threshold`/`--stage2-threshold` CLI; probe promoted to
+  `pipeline/tools/speaker_calibration_probe.py` (plan doc §10 asked for this); 7 new
+  regression tests. `docs/SPEAKER_RECLUSTER_PLAN.md` §3 marked SUPERSEDED in place.
+- **Corpus-wide**: 1,241,586 segs → 100,028 groups (was 117,902) → 21,930 speakers (was
+  17,000). Manifest-eligible speakers 5,458 → 6,477. Entries/hours unchanged (746,474 /
+  1,689.0h). Speakers hiding a whole sub-program below the same-speaker bar **68 → 2**;
+  intruder signature 181 → 59; eligible singletons 42.9% → 31.7%; merge error held at
+  **0/2,226**. `pytest` 575/575, `catalog verify` 17/17.
+- **Not fixed, tracked as [[T41]] and [[T42]]**: the extreme over-merge tail (22 speakers
+  still span >500 recordings, max 2,189 — average-linkage chaining, which a threshold cannot
+  reach) and Stage 1b's residual fragmentation of untagged recordings (median 7 distinct
+  speaker_ids per untagged episode). AS-Norm re-measured (EER 1.95% → 1.48%) and deferred a
+  second time. The "261 single-tag recordings → ratio 1.000" figure is **structural, not
+  evidence** — those recordings are 100% tagged.
 
 ### T39. Speaker re-clustering — two-stage rewrite, corpus-wide — done 2026-07-25
 - **What**: full plan `docs/SPEAKER_RECLUSTER_PLAN.md`; full write-up `DECISIONS.md`

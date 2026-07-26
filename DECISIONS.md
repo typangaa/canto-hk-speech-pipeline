@@ -2354,3 +2354,178 @@ residual 1.87x over-split is not further isolated or re-tuned this session — l
 documented, quantified gap rather than a silent "target met" close-out. Corpus-wide backup
 (`corpus.duckdb.pre_t39_phase2_pilot_backup`, 5.4GB) not yet deleted, pending a further
 session's sanity pass. `pending_task.md` T39 moved to Done with this entry's numbers.
+
+---
+
+## 2026-07-26 — SBS Cantonese 廣東話節目: PAUSE lifted, 109.2h retained
+
+**Finding (surfaced by a live-catalog audit, not by any doc)**: `sources/podcast_sources.yaml`
+carried SBS Cantonese as `status: "paused"` since 2026-06-10, with the gate written into the
+entry itself — *"Re-activate only after sampling confirms accent is acceptable native HK
+Cantonese."* That accent evaluation was never performed. Meanwhile the episodes downloaded
+before the pause had already flowed through the whole DAG, so **109.2 eligible hours (48,318
+segments, 6.5% of the 1,689.0h corpus — the 4th largest program by hours)** were sitting in
+the shipped manifest under an unresolved Hard Constraint 1 ("no overseas Cantonese") gate.
+The config said paused; the data said shipped. Nothing in `pending_task.md`, `PROGRESS.md`,
+or `DECISIONS.md` recorded the discrepancy.
+
+**Owner decision (2026-07-26)**: **retain the 109.2h and formally lift the PAUSE.** Owner
+judged the presenters' accent to be acceptable native HK Cantonese on existing knowledge of
+the programme, resolving the pending evaluation by owner call rather than by sampling. The
+alternatives put to the owner were (a) sample-then-decide and (b) exclude outright per the
+literal reading of Hard Constraint 1 (would have cut the corpus to ~1,580h — still far above
+target); both were declined in favour of retention.
+
+**Why this is consistent with Hard Constraint 1**: the constraint rejects audio that is
+*primarily* Guangzhou/overseas Cantonese. SBS Cantonese is an Australian *broadcaster*, but
+its presenters are HK-diaspora speaking HK Cantonese — the delivery, not the broadcaster's
+country of origin, is what the constraint is about. The constraint text is unchanged; this is
+an application of it, not an override of it.
+
+**Changed**: `sources/podcast_sources.yaml` — SBS entry `status: "paused"` → `"active"`, notes
+rewritten to record the re-activation and keep the original pause rationale as history. No
+data change: the 109.2h were already in the manifest, so no re-export, re-filter, or
+re-verify was needed. `metadata/manifest.jsonl` and `DATASET_REPORT.md` are unaffected.
+
+**Process lesson (the reason this entry exists at all)**: a `status: "paused"` in a source
+config does **not** retroactively remove already-ingested audio from the catalog — the pause
+only stops future downloads. Any future source pause that is meant to keep data *out of the
+corpus* has to be paired with an explicit catalog-side exclusion, otherwise the pipeline
+silently ships it. Worth a one-off audit of every non-active source entry against
+`raw_files`/`segments` before the next manifest export.
+
+---
+
+## 2026-07-26 — T40: speaker calibration split into two spaces; cannot-link scoped to 1a
+
+**Trigger**: an owner request for "the next implementation phase" turned into a live-catalog
+audit rather than a doc read. `pending_task.md`'s Tier 1 and Tier 2 were both empty, the DAG
+was fully drained (ASR backlog 0), and the corpus was 1,689.0h against a 100–500h target — so
+"more data" was demonstrably not the constraint. What the audit found instead was a defect in
+`speaker_id` that **T39 Phase 2 never measured**: it validated over-*split* (1.87×) and
+within-recording merge error (0/2,226), but cross-recording **over-merge was never quantified
+at all**. Measured 2026-07-26: 68 speaker_ids contained an entire sub-program (≥20 segments)
+whose mean cosine to its own speaker centroid sat *below 0.55* — the very threshold used to
+decide "same person"; one `speaker_id` spanned 667 distinct programs; `spk_000692` merged two
+unrelated podcast channels (`勵志鷹 LaichiEagle` 212 recordings + `HKcropcircle 廣東話Podcast`
+110 recordings); 51 segments had a *negative* cosine to their own centroid.
+
+### Root cause: one constant, two comparison spaces
+
+`docs/SPEAKER_RECLUSTER_PLAN.md` §1.2 measured **segment-to-segment** pairwise cosine and
+froze `stage_merge_cosine = 0.55` from that curve. But the pipeline compares embeddings in
+*two* places, and only one of them is segment-to-segment:
+
+| | compares | 0.55 delivers |
+|---|---|---|
+| Stage 1b (untagged within-recording clustering, **69.4% of the corpus**) | segment vs segment | FRR **10.70%** — too strict, fragments recordings |
+| Stage 2 (global cross-recording linking) | **pooled group centroid** vs same | FAR **8.57%** — too loose, chains mega-clusters |
+
+Pooling ~N segments shrinks within-speaker noise, so the group-level curve is a different
+curve: EER 1.95% @ 0.663, versus segment-level EER 5.92% @ 0.461. The plan doc's own §2
+operating-point row specifies "**purity-biased, FAR ≈ 1%**; merge errors are far more damaging
+to an embedding table than residual over-split" — but measured in the space Stage 2 actually
+decides in, 0.55 gave FAR 8.57% and *inverted* the bias (FRR 0.88% ≪ FAR 8.57%, i.e.
+merge-biased). One constant was simultaneously too strict in one space and 8.5× too loose in
+the other.
+
+The trial set is the same label-free construction the plan doc used, re-derived at both
+levels: genuine = one recording-speaker's segments split into two random halves, each pooled;
+impostor = two different `segment_turns.speaker_tag` values in the *same* recording, each
+pooled (same mic/room — the genuinely confusable case). 6,785 genuine + 11,967 impostor pairs
+over 6,785 groups from 1,745 multi-speaker recordings. Its segment-level numbers reproduce
+v1's (EER 5.92% vs 5.12%, FRR 10.70% vs 10.04% @0.55), which is what confirms the
+*methodology* was sound and only the *space* was wrong.
+
+### Second defect: cannot-link was applied to unproven splits
+
+Stage 2's cannot-link constraint ("two Stage-1 groups from one recording can never merge")
+was justified as *diarization proved these are different people*. That holds for path **1a**
+(a real `speaker_tag`). It does **not** hold for path **1b**, where the split came out of the
+very same cosine metric at the very same mis-calibrated threshold — circular, and worse,
+*permanent*: two 1b groups of the same person could never be re-merged by Stage 2. With 69.4%
+of segments untagged, this was the mechanism behind the residual over-split T39 left open.
+Measured before the fix: untagged recordings carried a median of **8** distinct `speaker_id`s
+each (p90 28, max 119) against **4** for tagged ones.
+
+### Shipped (calibration v2)
+
+- `metadata/labels/speaker_calibration.json` **v1 → v2**: `stage_merge_cosine: 0.55` replaced
+  by `stage1_split_cosine: 0.459` (segment-level EER point) and `stage2_merge_cosine: 0.688`
+  (group level, measured FAR 0.99% / FRR 2.28% — the design intent, finally honoured in the
+  right space). `centroid_audit_cosine: 0.75` unchanged. A `supersedes` block records why.
+- `pipeline/nodes/speaker.py`: two thresholds; `stage1_within_recording()` now also returns
+  `group_tagged`; `stage2_global_link(pooled, group_recording_key, group_tagged, threshold)`
+  builds cannot-link keys as *`recording_key` for 1a, `None` for 1b*;
+  `_enforce_cannot_link()` maps `None` to the empty set (never overlaps); the fallback's
+  cross-source rollup unions only *constrained* keys.
+- `pipeline/cli.py`: `--threshold` → `--stage1-threshold` / `--stage2-threshold`.
+- `pipeline/tools/speaker_calibration_probe.py` — the probe promoted out of scratchpad, as
+  plan doc §10 asked for. Deterministic (`RNG_SEED=20260726`); reproduces every number in the
+  JSON's `measured` block.
+- 7 new regression tests (1b may re-merge / 1a still may not / mixed recording / `None`
+  semantics / fallback rolls up only constrained keys / v2 exposes two distinct thresholds).
+  **575/575 pytest**, `pipe catalog verify` **17/17**.
+
+### Corpus-wide result — what improved, and what did not
+
+1,241,586 segments → **100,028** Stage-1 groups (was 117,902; the looser 1b threshold
+recovered ~18k fragments) → **21,930** speakers (was 17,000 — *more* speakers from *fewer*
+groups is precisely the signature of a stricter Stage 2 breaking up over-merged buckets).
+382s for Stage 2, 645s→~600s total. Still above `STAGE2_MAX_GROUPS_EXACT=90,000`, so the
+per-source-then-cross-source fallback engaged again; a single global pass would have needed
+~170GB against 166GB available, i.e. exactly the 2026-07-25 OOM line.
+
+| Metric | Before (v1) | After (v2) |
+|---|---|---|
+| Speakers with an entire program below the 0.55 bar | **68** (311,051 segs) | **2** (44,076 segs) |
+| Intruder signature (program cosine gap > 0.15) | **181** (593,464 segs) | **59** (222,934 segs) |
+| Speakers spanning > 100 recordings | 173 | 123 |
+| Median distinct programs, among > 100-recording speakers | 7 | **3** |
+| Eligible singleton speakers | 2,345 / 5,470 (**42.9%**) | 2,056 / 6,491 (**31.7%**) |
+| Distinct `speaker_id` per *untagged* recording (p50/p90/max) | 8 / 28 / 119 | 7 / 23 / **50** |
+| Within-recording merge error | 0 / 2,226 | **0 / 2,226** (held) |
+| Manifest entries / hours | 746,474 / 1,689.0h | unchanged |
+
+**Not fixed — the extreme over-merge tail.** 22 speaker_ids still span **more than 500
+distinct recordings**, the largest covering **2,189**. Max distinct programs under one
+speaker_id actually rose slightly, 667 → 694. Threshold calibration fixed the *bulk* (the
+68 → 2 row is the real win) but the tail is driven by a different mechanism it cannot reach:
+average-linkage **chaining**. Even at FAR 0.99%, ~1% of an enormous pair space is still a
+large absolute number of false accepts available to chain a cluster through, and the
+per-source fallback's two-level rollup adds its own approximation. Fixing this needs a
+structural change (a cluster-size or recording-count cap, a second pass that re-splits
+over-large clusters, or genuinely global rather than per-source linking), not another
+threshold.
+
+**Over-split is improved, not solved.** A median of 7 distinct `speaker_id`s per untagged
+podcast episode is still implausibly high.
+
+**A metric that looks like a win and is not.** All 261 recordings carrying exactly one
+`speaker_tag` resolved to exactly 1 `speaker_id` (ratio 1.000) — but those 261 recordings turn
+out to be **100% tagged, with zero untagged segments between them**. Stage 1a puts all
+same-tag segments in one group by construction and Stage 2 gives that group one label, so the
+1.000 is *structural*. It confirms no regression; it is **not** evidence about over-split, and
+is recorded here so it is not later mistaken for some.
+
+### Caveat bounding every number above
+
+Both sides of the trial set are drawn from *within* a single recording, sharing mic, room and
+session. That is conservative for impostors (same-session pairs are the hardest) but
+**optimistic for genuine pairs** — real cross-recording same-speaker scores are lower, so the
+true FRR at 0.688 is higher than the measured 2.28%. Closing that gap needs cross-recording
+genuine labels, which only `calibrate serve`'s speaker cross-check can supply, and which
+remains effectively unused (4 `wrong_speaker_id` flags across 499 reviewed rows). AS-Norm was
+re-measured (group-level EER 1.95% → 1.48%) and **deferred a second time** — real, but
+second-order next to the 8.5× FAR reduction, and it would have to be threaded into
+`stage2_global_link`'s precomputed matrix.
+
+### Downstream
+
+Every segment's `speaker_id` and `ref_audio` changed again, one day after T39 Phase 2 did the
+same. canto-tts was **actively mid-training during this run** (`finetune/nano/sft.py`, ~70
+minutes in at the time of the re-cluster) — it consumes an already-encoded corpus, so the
+running job is unaffected, but `docs/REF_AUDIO_SPEAKER_ID_HANDOFF.md` §6's guidance still
+stands: rebuilding their v8/v9 base from a new manifest is a Phase-5 fallback knob, worth
+spending only if clone CER lands in the 11–12.5% band. Their own ECAPA cos ≥ 0.70 pair gate
+already defends against our over-merge, which is why none of this was ever a blocker for them.

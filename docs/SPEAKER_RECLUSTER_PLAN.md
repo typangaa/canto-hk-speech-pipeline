@@ -144,8 +144,24 @@ max 21); 78% are `SPEAKER_UNKNOWN` (diarization failed or was skipped upstream).
 
 ## 3. Frozen constants
 
+> ⚠️ **SUPERSEDED 2026-07-26 by T40 (calibration v2).** This section's single
+> `STAGE_MERGE_COSINE = 0.55` was measured on **segment-to-segment** pairwise
+> cosine (§1.2) but then applied to **both** Stage 1b (segment space, correct)
+> **and** Stage 2 (pooled-group-centroid space, a different curve entirely).
+> Re-measured at both levels on 2026-07-26, 0.55 turned out to be
+> simultaneously **too strict** for Stage 1b (FRR 10.70%, fragmenting the
+> 69.4% of the corpus that carries no diarization tag) and **too loose** for
+> Stage 2 (FAR 8.57%, against the ~1% this document's own §2 "purity-biased"
+> operating-point row calls for — the bias was inverted). v2 splits it into
+> `stage1_split_cosine=0.459` and `stage2_merge_cosine=0.688`, and scopes the
+> cannot-link constraint to path-1a groups only. See `DECISIONS.md`
+> 2026-07-26, `metadata/labels/speaker_calibration.json`'s `supersedes` block,
+> and `pipeline/tools/speaker_calibration_probe.py` (the promoted probe §10
+> asked for). **The rest of this section is kept verbatim as the historical
+> v1 record — do not implement from it.**
+
 ```python
-# metadata/labels/speaker_calibration.json  (versioned constant, v1)
+# metadata/labels/speaker_calibration.json  (versioned constant, v1 — SUPERSEDED)
 STAGE_MERGE_COSINE   = 0.55   # -> AgglomerativeClustering(distance_threshold=0.45)
 CENTROID_AUDIT_COS   = 0.75   # reporting threshold only, never gates
 ```

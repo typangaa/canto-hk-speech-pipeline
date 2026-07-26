@@ -352,8 +352,21 @@ def test_manifest_build_matches_expected_corpus_totals(catalog_conn):
     # improvement, though short of the plan doc's stated <=1.2x target; see DECISIONS.md
     # 2026-07-25 T39 entry for the full residual-over-split discussion). count/hours/tier
     # distribution unaffected -- pure speaker_id re-clustering (11419 -> 5458).
+    #
+    # BASELINE_SPEAKERS ROSE AGAIN 2026-07-26 (T40, DECISIONS.md 2026-07-26): 5458 -> 6477.
+    # T39's single frozen constant (0.55) had been measured on SEGMENT-to-segment cosine but
+    # was applied to Stage 2, which compares POOLED GROUP CENTROIDS -- a different curve. In
+    # that space 0.55 delivered FAR 8.57%, not the ~1% the plan doc's own purity-biased
+    # design intent called for, so Stage 2 was silently merge-biased and chained together
+    # speakers that were never the same person (measured: 68 speaker_ids each hid an entire
+    # sub-program scoring below the same-speaker bar). Calibration v2 splits the constant in
+    # two (stage1_split_cosine=0.459 for the segment space, stage2_merge_cosine=0.688 for the
+    # group space) and scopes cannot-link to path-1a groups only. A STRICTER Stage 2 yields
+    # MORE speakers from FEWER Stage-1 groups -- that inversion is the fix working, not a
+    # regression. Re-verified via a fresh manifest.export per this docstring's own update
+    # policy. count/hours/tier distribution again unaffected -- pure speaker_id re-clustering.
     BASELINE_COUNT = 746474
-    BASELINE_SPEAKERS = 5458
+    BASELINE_SPEAKERS = 6477
     BASELINE_GOLD = 197
     BASELINE_AUTO_GOLD = 369819
     BASELINE_SILVER = 257926

@@ -477,12 +477,15 @@ sources:
     priority: "medium"
     estimated_hours: 200
     max_age_days: 365
-    status: "paused"
+    status: "active"
     notes: >
-      PAUSED 2026-06-10 — user requires HK Cantonese only. SBS is an Australian service
-      targeting HK diaspora; presenters may have Australia-influenced accent or non-HK
-      phonology. Already downloaded episodes need accent evaluation before use.
-      Re-activate only after sampling confirms accent is acceptable native HK Cantonese.
+      RE-ACTIVATED 2026-07-26 (owner decision) — the 2026-06-10 PAUSE is lifted. Owner
+      judged the presenters' accent to be acceptable native HK Cantonese, so the pending
+      accent evaluation is resolved by owner call rather than by sampling. See DECISIONS.md
+      2026-07-26. Prior note kept for history: PAUSED 2026-06-10 — user requires HK
+      Cantonese only. SBS is an Australian service targeting HK diaspora; presenters may
+      have Australia-influenced accent or non-HK phonology. Already downloaded episodes
+      need accent evaluation before use.
 
 
   # ──────────────────────────────────────────────
