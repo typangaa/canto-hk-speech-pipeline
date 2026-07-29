@@ -381,8 +381,21 @@ def test_manifest_build_matches_expected_corpus_totals(catalog_conn):
     # duplicate copies). Nothing was deleted from disk: filters.dupe_group_id records
     # which group drove each exclusion, so raising DEDUP_MIN_RECORDINGS and
     # re-exporting restores them without re-scanning.
+    # BASELINE_SPEAKERS ROSE AGAIN 2026-07-29 (Speaker ID v2 Phase A6+C,
+    # DECISIONS.md 2026-07-29): A6's corpus-wide re-cluster (T42 fix -- Stage
+    # 1b was fragmenting untagged recordings because diarization had simply
+    # never run on them) moved the total speaker.cluster count 21,930 ->
+    # 21,943 (essentially flat) but changed WHICH segments cluster together,
+    # nudging manifest-eligible speakers 6458 -> 6937. Phase C then raised
+    # STAGE2_MERGE_COSINE 0.688 -> 0.80 (owner-chosen conservative prior --
+    # a same-day min-segment-gate companion mechanism was tried, found to
+    # have no usable operating point on this corpus's mostly-low-airtime
+    # speaker population, and reverted; only the threshold change survived),
+    # moving total speakers 21,943 -> 31,494 (+43.5%) and manifest-eligible
+    # 6937 -> 10504. count/hours/tier distribution again unaffected -- pure
+    # speaker_id re-clustering. Re-verified via a fresh manifest.export.
     BASELINE_COUNT = 699164
-    BASELINE_SPEAKERS = 6458
+    BASELINE_SPEAKERS = 10504
     BASELINE_GOLD = 183
     BASELINE_AUTO_GOLD = 336663
     BASELINE_SILVER = 246147
