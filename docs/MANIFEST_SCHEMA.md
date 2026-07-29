@@ -28,6 +28,7 @@
   "duration_sec":   6.97,
   "sample_rate":    48000,
   "speaker_id":     "rthk_001",
+  "speaker_id_local": "rthk/20230325#SPEAKER_00",
   "gender":         "male",
   "style":          "formal",
   "snr_db":         35.2,
@@ -331,6 +332,27 @@ not a real speaker cluster.
 
 ---
 
+### `speaker_id_local` — string or null, always present (added 2026-07-29)
+
+Recording-scoped speaker identity, sourced from `segment_turns` (real diarization-evidenced
+`SPEAKER_NN` tags, never `SPEAKER_UNKNOWN`) rather than cross-recording embedding clustering.
+
+**Format**: `{recording_key}#{speaker_tag}` — e.g. `podcast/ep123#SPEAKER_01`.
+
+**Null when** the segment has no `segment_turns` row (~4.6% of manifest-eligible entries at
+the 2026-07-29 export) — **never falls back to the global `speaker_id`**. The two fields have
+different precision guarantees: `speaker_id_local` is diarization evidence within one
+recording (high purity, small pool); `speaker_id` is cross-recording embedding clustering
+(large pool, looser — see that field's over-merge/over-split history in
+`docs/SPEAKER_ID_V2_PLAN.md`). Substituting one for the other would destroy that distinction
+for a consumer relying on it, so this field is always present with an explicit `null` rather
+than omitted like `ref_audio` below.
+
+**Not** used by `ref_audio`'s pairing logic (`_assign_ref_audio()`, unchanged) — that stays
+keyed on the global `speaker_id`. See `docs/SPEAKER_ID_V2_PLAN.md` §5 for the full design.
+
+---
+
 ### `ref_audio` — string, optional (added 2026-07-25)
 
 Absolute path to **another** manifest-eligible segment sharing this entry's real
@@ -494,7 +516,7 @@ from pathlib import Path
 REQUIRED_FIELDS = [
     "id","audio_path","source","source_url","program","domain",
     "text","text_verified","asr_candidates","asr_agreement","jyutping","jyutping_cs",
-    "duration_sec","sample_rate","speaker_id",
+    "duration_sec","sample_rate","speaker_id","speaker_id_local",
     "gender","style","snr_db","dnsmos","english_ratio","created_at"
 ]
 SOURCE_ENUM  = {"rthk","youtube","podcast","hktv","radio","audiobook","gov","drama","edu"}
@@ -571,7 +593,13 @@ sys.exit(0 if errors == 0 else 1)
 
 - One JSON object per line. No trailing commas.
 - UTF-8 encoding. BOM not allowed.
-- No null values — use `""` for empty strings, `0.0` for missing numeric scores.
+- No null values — use `""` for empty strings, `0.0` for missing numeric scores. **One
+  intentional exception: `speaker_id_local` is genuinely JSON `null` when a segment has no
+  `segment_turns` row.** Unlike every other field, `null` here is a meaningful third state
+  ("not diarization-evidenced") distinct from both "has a value" and "field omitted" — an
+  empty-string sentinel would be ambiguous with a real (if malformed) value, and omitting the
+  key (the `ref_audio` convention) would make a present-vs-absent check silently do the wrong
+  thing for a field consumers are expected to null-check on every single entry, not just some.
 - All float fields use `round(value, n_decimals)` — no scientific notation.
 - File must be sortable by `id` (useful for reproducible train/val splits).
 

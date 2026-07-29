@@ -29,6 +29,7 @@ def _row(**overrides):
         35.2, 3.8, 0.02,
         "silver",
         None, None, None, None, None,
+        "youtube/x", "SPEAKER_00",
     )
     if not overrides:
         return base
@@ -40,6 +41,7 @@ def _row(**overrides):
         "snr_db", "dnsmos", "english_ratio",
         "tier",
         "pause_plan_raw", "n_punct", "n_no_pause", "n_short", "n_long",
+        "recording_key", "speaker_tag",
     ]
     d = dict(zip(fields, base))
     d.update(overrides)
@@ -79,6 +81,27 @@ def test_build_entry_none_gender_style_default_unknown_formal():
 def test_build_entry_missing_created_at_falls_back_to_today():
     entry = build_entry(_row(created_at=None), [])
     assert entry["created_at"]  # non-empty ISO-ish string
+
+
+# ---------------------------------------------------------------------------
+# speaker_id_local -- Speaker ID v2 Phase B additive field (2026-07-29)
+# ---------------------------------------------------------------------------
+
+def test_build_entry_speaker_id_local_present_when_tagged():
+    entry = build_entry(_row(recording_key="youtube/x", speaker_tag="SPEAKER_00"), [])
+    assert entry["speaker_id_local"] == "youtube/x#SPEAKER_00"
+
+
+def test_build_entry_speaker_id_local_null_when_untagged():
+    entry = build_entry(_row(speaker_tag=None), [])
+    assert entry["speaker_id_local"] is None
+    assert "speaker_id_local" in entry  # key always present, unlike ref_audio
+
+
+def test_build_entry_speaker_id_local_never_falls_back_to_global_speaker_id():
+    entry = build_entry(_row(speaker_id="youtube_042", speaker_tag=None), [])
+    assert entry["speaker_id"] == "youtube_042"
+    assert entry["speaker_id_local"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -344,8 +367,8 @@ def test_discover_joins_pause_plan_when_present(scratch_conn):
 
     ag1 = next(row for row in discover(conn) if row[0] == "ag1")
     sv1 = next(row for row in discover(conn) if row[0] == "sv1")
-    assert ag1[-5] == "[]"  # pp.plan
-    assert sv1[-5] is None  # no pause_plan row for silver -> LEFT JOIN NULL
+    assert ag1[-7] == "[]"  # pp.plan
+    assert sv1[-7] is None  # no pause_plan row for silver -> LEFT JOIN NULL
 
 
 def test_discover_min_tier_auto_gold_includes_gold_excludes_silver(scratch_conn):

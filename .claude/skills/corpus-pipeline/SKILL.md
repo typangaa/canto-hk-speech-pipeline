@@ -39,7 +39,8 @@ Per-node detail beyond the one-liners here is in each node file's module docstri
 | `tier.assign` | `asr_agreement`+`filters` | `tiers` | verification-confidence tier — see "Two tier axes" |
 | `quality_tier.assign` | `tiers`+`filters`+`labels_*` | `quality_tiers` | A/B acoustic-cleanliness tier, gold+auto_gold scope only |
 | `calibrate.sample` | `asr_agreement`+`filters`+`tiers` | `calibration_review` | queues a random sample for human review |
-| `manifest.build` / `.export` | `filters`+`g2p`+`speakers`+`tiers`+`pause_plan` | `metadata/*.jsonl` | final JSONL + 95/5 split; `--min-tier` / `--min-quality-tier` / `--min-agreement` |
+| `manifest.build` | `filters`+`g2p`+`speakers`+`tiers`+`pause_plan` | **nothing** — in-memory only, prints a summary | ⚠️ does NOT write `metadata/*.jsonl` despite the name; use `manifest.export` for that (tripped up 2026-07-29, Speaker ID v2 Phase B) |
+| `manifest.export` | same join as `.build` | `metadata/*.jsonl` | the actual file-writer: final JSONL + 95/5 split; `--min-tier` / `--min-quality-tier` / `--min-agreement` |
 | `report.build` | same join as `manifest.build` | `metadata/DATASET_REPORT.md` | live acceptance-criteria report |
 | `label.suite` / `.music` / `.prosody` | `segments`/`raw_files` | `labels_*` | decode-once fan-out for the TTS-quality label store |
 | `label.calibrate` / `label.store` | label tables | `metadata/labels*.jsonl` | rate/pitch calibration + bucketed label export |

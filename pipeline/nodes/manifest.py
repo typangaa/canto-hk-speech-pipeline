@@ -89,6 +89,20 @@ itself. Omitted (never null) for the `_unk` fallback bucket (not a real cluster 
 within it would cross-pair unrelated speakers) and for singleton clusters (no other clip to
 offer) -- same "omit unreliable, never null" convention as the P3 pause fields below.
 
+`speaker_id_local` field (added 2026-07-29, Speaker ID v2 Phase B, docs/SPEAKER_ID_V2_PLAN.md
+section 5)
+-----------------------------------------------------------------------
+Additive: `f"{recording_key}#{speaker_tag}"` from a LEFT JOIN on `segment_turns` (real
+`SPEAKER_NN` tags only, written by `speaker.turns`/A2 and the A5 `backfill_segment_turns.py`
+tool -- never `SPEAKER_UNKNOWN`, see that table's schema comment). Present (KEY ALWAYS SET)
+on every entry, value is JSON `null` when the segment has no `segment_turns` row -- unlike
+`ref_audio` above, this field is NEVER omitted and NEVER falls back to the global
+`speaker_id`: the two fields have different precision guarantees (`speaker_id_local` is
+diarization-evidenced within one recording; `speaker_id` is cross-recording embedding
+clustering, looser) and silently substituting one for the other would destroy that
+distinction for a consumer relying on it. `_assign_ref_audio()` is intentionally NOT changed
+to use `speaker_id_local` -- stays keyed on the global `speaker_id`, unchanged.
+
 P3 pause-token fields (docs/PAUSE_TOKEN_PUNCTUATION_PLAN.md P3)
 -----------------------------------------------------------------
 Two ADDITIVE fields, LEFT JOINed off `pause_plan` (pipeline/nodes/pause_plan.py, P2):
@@ -202,7 +216,8 @@ MANIFEST_DISCOVER_SQL = """
         g.jyutping, g.jyutping_cs,
         f.snr_db, f.dnsmos, f.english_ratio,
         t.tier,
-        pp.plan, pp.n_punct, pp.n_no_pause, pp.n_short, pp.n_long
+        pp.plan, pp.n_punct, pp.n_no_pause, pp.n_short, pp.n_long,
+        s.recording_key, st.speaker_tag
     FROM segments s
     JOIN asr_agreement a ON s.id = a.id
     JOIN g2p g ON s.id = g.id
@@ -211,6 +226,7 @@ MANIFEST_DISCOVER_SQL = """
     LEFT JOIN speakers sp ON s.id = sp.id
     LEFT JOIN quality_tiers qt ON s.id = qt.id
     LEFT JOIN pause_plan pp ON s.id = pp.id AND pp.provenance = 'pause_plan'
+    LEFT JOIN segment_turns st ON s.id = st.id
     WHERE
         (f.pass = TRUE OR (f.pass IS NULL AND f.provenance IS NULL))
         AND (g.valid_fraction >= 0.80 OR (g.valid_fraction IS NULL AND g.provenance IS NULL))
@@ -312,6 +328,7 @@ def build_entry(row: tuple, asr_candidates: list[dict]) -> dict:
         snr_db, dnsmos, english_ratio,
         tier,
         pause_plan_raw, n_punct, n_no_pause, n_short, n_long,
+        recording_key, speaker_tag,
     ) = row
 
     text = best_text or ""
@@ -331,6 +348,7 @@ def build_entry(row: tuple, asr_candidates: list[dict]) -> dict:
         "duration_sec": round(float(duration_sec), 3),
         "sample_rate": int(sample_rate),
         "speaker_id": speaker_id or f"{source}_unk",
+        "speaker_id_local": f"{recording_key}#{speaker_tag}" if speaker_tag else None,
         "gender": gender or "unknown",
         "style": style or "formal",
         "snr_db": round(float(snr_db), 1),
