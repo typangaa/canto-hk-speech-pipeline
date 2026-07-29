@@ -33,7 +33,7 @@
   style: "formal"
   priority: "high"
   estimated_hours: 1000
-  status: "evaluate"
+  status: "paused"
   notes: >
     UNVERIFIED — candidate sourced from agy-gemini online research (2026-07-20), not yet
     spot-checked via yt-dlp or listened to. Run yt-dlp --simulate --dump-json + a 2-3 episode
@@ -48,6 +48,13 @@
     at legco.gov.hk/en/legco-business/webcast.html with HLS stream links, a possible future
     stretch-goal alternative access point if the YouTube channel's archive proves incomplete —
     would need different download tooling (not a yt-dlp channel dump), out of scope for now.
+    PAUSED 2026-07-28: two separate bulk-download attempts (16:41 and 17:51) both hit YouTube
+    bot-check within the first ~1-2 min ("Sign in to confirm you're not a bot", hundreds of
+    consecutive errors, 0 successful downloads each time), even though a single --simulate
+    request against this same channel succeeded cleanly in between the two attempts. The block
+    appears to trigger specifically on this channel's bulk enumeration, not on isolated
+    requests or other channels tried the same session. Do not retry without a longer cooldown
+    (hours+) and start with --limit on a small batch, not a full bulk run.
 
 - name: "Information Services Department (ISD) HKSAR"
   url: "https://www.youtube.com/@isdgovhk"

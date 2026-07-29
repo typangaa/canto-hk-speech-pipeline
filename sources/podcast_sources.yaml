@@ -1754,6 +1754,138 @@ sources:
     status: "active"
     notes: "FOUND 2026-07-15. Culture and reflections by HK couple. Natural conversational register, warm room acoustics, clean audio."
 
+  # ──────────────────────────────────────────────
+  # Female-Hosted (Added 2026-07-27, T31 female-voice diversity push)
+  # ──────────────────────────────────────────────
+  # feedUrl resolved via iTunes Lookup API (https://itunes.apple.com/lookup?id=...)
+  # from apple_podcast_id, then verified live with curl + feedparser 2026-07-27.
+
+  - name: "職女聲 (粵語/廣東話)"
+    rss_url: "https://feed.firstory.me/rss/user/ckpxnrokww2dd08587r0gc9mu"
+    source: "podcast"
+    language: "yue"
+    domain: "lifestyle"
+    style: "casual"
+    priority: "high"
+    estimated_hours: 40
+    max_age_days: 730
+    status: "active"
+    apple_podcast_id: 1573198337
+    notes: >
+      VERIFIED RSS 2026-07-27 (feedparser: 116 entries). 3 female hosts (蘇媚, Rachel,
+      Polly) discussing workplace/relationships/beauty/health/parenting. HK Cantonese,
+      home-studio quality. 3 distinct female voices — good for speaker diversity.
+
+  - name: "姐妹悄悄話 SistersTalkTalkShow"
+    rss_url: "https://anchor.fm/s/13f91920/podcast/rss"
+    source: "podcast"
+    language: "yue"
+    domain: "lifestyle"
+    style: "casual"
+    priority: "high"
+    estimated_hours: 60
+    max_age_days: 730
+    status: "active"
+    apple_podcast_id: 1495159355
+    notes: >
+      VERIFIED RSS 2026-07-27 (205 items, HTTP 200, latest pubDate 2026-07-22 — very
+      active). 2 female hosts (Melody, Jenny), women's lifestyle/relationships chat.
+      Large episode count.
+
+  - name: "GRL PWR TALKS 女力心聲"
+    rss_url: "https://feed.firstory.me/rss/user/cl1bp0v9u00be0h185mgpa1kb"
+    source: "podcast"
+    language: "yue"
+    domain: "lifestyle"
+    style: "interview"
+    priority: "medium"
+    estimated_hours: 40
+    max_age_days: 730
+    status: "active"
+    apple_podcast_id: 1478507323
+    notes: >
+      VERIFIED RSS 2026-07-27 (164 items, HTTP 200). Single female host Anne (申芷熙),
+      female empowerment / interviews. Large archive.
+
+  - name: "飛達媽與卡樂B"
+    rss_url: "https://anchor.fm/s/bcab3f6c/podcast/rss"
+    source: "podcast"
+    language: "yue"
+    domain: "parenting"
+    style: "casual"
+    priority: "medium"
+    estimated_hours: 8
+    max_age_days: 730
+    status: "active"
+    notes: >
+      VERIFIED RSS 2026-07-27 (22 items, HTTP 200; smaller than research-doc estimate
+      of 200+ eps — actual feed only exposes 22). Single female host Frida Lee, natural
+      parenting conversation, home studio quality.
+
+  - name: "全女班 廣東話Podcast"
+    rss_url: "https://anchor.fm/s/cfe99920/podcast/rss"
+    source: "podcast"
+    language: "yue"
+    domain: "lifestyle"
+    style: "casual"
+    priority: "low"
+    estimated_hours: 3
+    max_age_days: 730
+    status: "evaluate"
+    apple_podcast_id: 1657907929
+    notes: >
+      VERIFIED RSS 2026-07-27 (11 items, HTTP 200). 4 female hosts (@allgirlboss),
+      relationships/gossip. Small episode count, casual home recording — evaluate
+      audio quality before bulk use.
+
+  - name: "吹水奇懸 (Water Blowing Mysteries)"
+    rss_url: "https://feeds.megaphone.fm/BLU8288544994"
+    source: "podcast"
+    language: "yue"
+    domain: "true_crime"
+    style: "casual"
+    priority: "high"
+    estimated_hours: 150
+    max_age_days: 1095
+    status: "skip"
+    notes: >
+      REJECTED 2026-07-28 — agy-gemini research (2026-07-28) claimed this RSS was
+      verified/active; direct check (feedparser + raw HTTP) returns 404 Not Found. Dead
+      URL, do not use unless a working feed is found and re-verified.
+
+  - name: "殺人魔 MORE 查"
+    rss_url: "https://anchor.fm/s/e53a272c/podcast/rss"
+    source: "podcast"
+    language: "yue"
+    domain: "true_crime"
+    style: "casual"
+    priority: "high"
+    estimated_hours: 100
+    max_age_days: 1095
+    status: "skip"
+    notes: >
+      REJECTED 2026-07-28 — agy-gemini research (2026-07-28) claimed this RSS was
+      verified/active; direct check (feedparser + raw HTTP) returns 404 Not Found. Dead
+      URL, do not use unless a working feed is found and re-verified.
+
+  - name: "過期生活指南 (One Night Talk)"
+    rss_url: "https://anchor.fm/s/f54a63ac/podcast/rss"
+    source: "podcast"
+    language: "yue"
+    domain: "parenting"
+    style: "casual"
+    priority: "high"
+    estimated_hours: 200
+    max_age_days: 1095
+    status: "skip"
+    notes: >
+      REJECTED 2026-07-28 — RSS itself resolves fine (1071 episodes, very active, latest
+      2026-07-14), but agy-gemini's "HK males in diaspora/local" description was
+      inaccurate: feed title/description explicitly state "Voice from Vancouver Canada
+      溫哥華人廣東話Podcast" — this is a Vancouver-based overseas-Cantonese diaspora show,
+      not HK-based. VIOLATES CLAUDE.md hard constraint #1 (HK Cantonese only, reject
+      overseas Cantonese). Do not activate.
+
 # ──────────────────────────────────────────────
 # Download Configuration
 # ──────────────────────────────────────────────

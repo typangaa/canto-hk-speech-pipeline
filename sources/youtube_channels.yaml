@@ -544,6 +544,79 @@
     Evaluate DNSMOS distribution before bulk download. max_age_days=365 required.
 
 # ──────────────────────────────────────────────
+# Female-Hosted, batch 2 (Added 2026-07-27, T31 female-voice diversity push)
+# ──────────────────────────────────────────────
+# Handles spot-checked live 2026-07-27 via `yt-dlp --cookies-from-browser chrome
+# --flat-playlist --playlist-items 1-6` (channel bot-check active since 2026-07-16 —
+# cookies required). @hanatam (Hana Tam) returned HTTP 404, dropped from consideration.
+
+- name: "Coffee Lam (CoffeeSweat)"
+  url: "https://www.youtube.com/channel/UCxCZqbizSsnntlz6w0fN8hA"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "fitness"
+  style: "narration"
+  priority: "high"
+  estimated_hours: 60
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    Verified reachable 2026-07-27 (cookies-from-browser chrome). Former TVB actress,
+    yoga/fitness/parenting content, 1.75M subs. Titles mix English/Cantonese but content
+    is HK Cantonese narration per prior research. Evaluate 5+ videos before bulk download.
+
+- name: "張媽媽廚房 Mama Cheung"
+  url: "https://www.youtube.com/@MamaCheung"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "cooking"
+  style: "narration"
+  priority: "high"
+  estimated_hours: 30
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    Verified reachable 2026-07-27 (cookies-from-browser chrome). Authentic Cantonese
+    home cooking narration, 8+ years active. Bilingual titles/captions, Cantonese audio.
+    Evaluate 5+ videos before bulk download.
+
+- name: "倪晨曦 misselvani"
+  url: "https://www.youtube.com/@misselvani"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "lifestyle"
+  style: "narration"
+  priority: "medium"
+  estimated_hours: 40
+  max_age_days: 365
+  status: "evaluate"
+  notes: >
+    Verified reachable 2026-07-27 (cookies-from-browser chrome). Former model/actress,
+    fashion/beauty/lifestyle/family vlog, 885K+ followers. Titles in Traditional Chinese,
+    consistent HK Cantonese content. Evaluate 5+ videos before bulk download.
+
+- name: "Emi Wong"
+  url: "https://www.youtube.com/@emiwong"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "fitness"
+  style: "narration"
+  priority: "low"
+  estimated_hours: 20
+  max_age_days: 365
+  status: "evaluate"
+  notes: >
+    Verified reachable 2026-07-27 (cookies-from-browser chrome). HK's highest-subscriber
+    YouTuber (3M+), fitness/beauty. CAUTION: sampled titles skew heavily English
+    (workout/vlog content) — likely mixed-language channel with lower Cantonese yield
+    than other entries here. lang_screen.auto will reject non-Cantonese raw files
+    automatically; kept low priority given expected low yield.
+
+# ──────────────────────────────────────────────
 # Sports / Racing / Football (Added 2026-06-10, Hermes sports search)
 # Domain gap filled: casual fast-paced Cantonese, sports vocabulary
 # ──────────────────────────────────────────────
@@ -2998,6 +3071,356 @@
   max_age_days: 365
   status: "active"
   notes: "FOUND 2026-07-12. Economical panel discussions and stock commentary. Clean broadcast audio, highly intelligible speech."
+
+# ──────────────────────────────────────────────
+# High Priority — Domain Diversity, seeded 2026-07-28 (agy-gemini research)
+# Sourced to cover domains this corpus previously lacked: sports, cooking,
+# finance call-in, comedy/stand-up, true crime, religious, tech review,
+# male-perspective parenting, elderly/working-class register. All UNVERIFIED —
+# not yet spot-checked with yt-dlp or listened to. Run yt-dlp --simulate
+# --dump-json + a 2-3 episode listen test per docs/SOURCE_GUIDE.md before
+# promoting to status: active. NOTE 2026-07-28: YouTube channel downloads are
+# currently hitting a hard bot-check wall on this machine ("Sign in to confirm
+# you're not a bot", 496/496 failed on a LegCo test run) — do not bulk-download
+# any of these until that clears; verify with a single --simulate call first.
+# ──────────────────────────────────────────────
+
+- name: "Rational Football Analysis (理性分析)"
+  url: "https://www.youtube.com/@RationalFootballAnalysis"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "sports"
+  style: "formal"
+  priority: "high"
+  estimated_hours: 100
+  status: "evaluate"
+  notes: >
+    UNVERIFIED — agy-gemini research 2026-07-28. Tactical football breakdowns,
+    manager systems, transfer reviews. Semi-formal analytical register, ~200 videos.
+
+- name: "Jumpball 自由斟"
+  url: "https://www.youtube.com/@jumpball2022"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "sports"
+  style: "casual"
+  priority: "high"
+  estimated_hours: 150
+  status: "evaluate"
+  notes: >
+    UNVERIFIED — agy-gemini research 2026-07-28. NBA discussion podcast, co-hosted,
+    casual conversational banter. Natural multi-speaker flow, ~150 videos.
+
+- name: "SlamTalk Podcast"
+  url: "https://www.youtube.com/@SlamTalkPodcast"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "sports"
+  style: "formal"
+  priority: "high"
+  estimated_hours: 300
+  status: "evaluate"
+  notes: >
+    UNVERIFIED — agy-gemini research 2026-07-28. Basketball league panel reviews by
+    professional HK sports commentators. Clean structured speech, ~300 videos.
+
+- name: "職人吹水 SingSingKitchen"
+  url: "https://www.youtube.com/@singsingkitchen"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "cooking"
+  style: "casual"
+  priority: "high"
+  estimated_hours: 1000
+  status: "evaluate"
+  notes: >
+    UNVERIFIED — agy-gemini research 2026-07-28. Veteran HK chef "星星師傅", home
+    cooking / 茶餐廳 classics. Highly authentic working-class/trade register,
+    ~2500 videos — massive volume, single primary speaker.
+
+- name: "Lou4Zou3 爐灶"
+  url: "https://www.youtube.com/@Lou4Zou3"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "cooking"
+  style: "narration"
+  priority: "medium"
+  estimated_hours: 80
+  status: "evaluate"
+  notes: >
+    UNVERIFIED — agy-gemini research 2026-07-28. Traditional Cantonese recipe/technique
+    preservation, narration + interview clips, ~200 videos.
+
+- name: "點 Cook Guide (馬田)"
+  url: "https://www.youtube.com/@dimcookguide"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "cooking"
+  style: "casual"
+  priority: "high"
+  estimated_hours: 500
+  status: "evaluate"
+  notes: >
+    UNVERIFIED — agy-gemini research 2026-07-28. HK creator Martin, energetic baking/
+    street food/tasting challenges, standard youth/middle-class register, ~1500 videos.
+
+- name: "RagaFinance 財經台"
+  url: "https://www.youtube.com/@RagaFinance"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "finance"
+  style: "casual"
+  priority: "high"
+  estimated_hours: 3000
+  status: "evaluate"
+  notes: >
+    UNVERIFIED — agy-gemini research 2026-07-28. Financial web radio: market open/close,
+    macro commentary, retail investor call-in. Huge volume (~5000 videos), spontaneous
+    speech with financial jargon.
+
+- name: "郭Sir財經直播 KwokSirFinance"
+  url: "https://www.youtube.com/@KwokSirFinance"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "finance"
+  style: "casual"
+  priority: "high"
+  estimated_hours: 1500
+  status: "evaluate"
+  notes: >
+    UNVERIFIED — agy-gemini research 2026-07-28. Veteran analyst "Kwok Sir", daily
+    multi-hour stock livestreams with Q&A. Sustained monologue, heavy market
+    terminology, ~1000 videos.
+
+- name: "TASTY MONEY"
+  url: "https://www.youtube.com/@tastymoneyhk"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "finance"
+  style: "casual"
+  priority: "medium"
+  estimated_hours: 1500
+  status: "evaluate"
+  notes: >
+    UNVERIFIED — agy-gemini research 2026-07-28. Live market analysis targeting younger
+    retail investors. Fast-paced, slang-integrated, ~2000 videos.
+
+- name: "棟篤笑 Tim (Chan Lok Tim)"
+  url: "https://www.youtube.com/@timchancomedy"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "comedy"
+  style: "expressive"
+  priority: "high"
+  estimated_hours: 150
+  status: "evaluate"
+  notes: >
+    UNVERIFIED — agy-gemini research 2026-07-28. HK stand-up comedian, live stand-up
+    clips + crowd-work + co-hosted talk-show 痴線架. Expressive prosody, ~300 videos.
+
+- name: "Vivek Mahbubani (阿V)"
+  url: "https://www.youtube.com/@funnyvivek"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "comedy"
+  style: "expressive"
+  priority: "medium"
+  estimated_hours: 50
+  status: "evaluate"
+  notes: >
+    UNVERIFIED — agy-gemini research 2026-07-28. Native HK-born bilingual comedian,
+    stand-up + cultural commentary, precise local slang, ~200 videos.
+
+- name: "JFFLive"
+  url: "https://www.youtube.com/@JFFLive"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "talk_show"
+  style: "casual"
+  priority: "high"
+  estimated_hours: 4000
+  status: "evaluate"
+  notes: >
+    UNVERIFIED — agy-gemini research 2026-07-28. 4-man HK youth crew, spontaneous
+    gaming chats/phone-in call shows/banter. Gold-standard unscripted slang-heavy
+    modern HK youth register. Very high volume (~2000 videos).
+
+- name: "詭秘檔案 - 奇案、懸案"
+  url: "https://www.youtube.com/@mrmysterioussss"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "documentary"
+  style: "narration"
+  priority: "high"
+  estimated_hours: 120
+  status: "evaluate"
+  notes: >
+    UNVERIFIED — agy-gemini research 2026-07-28. Scripted documentary-style narration on
+    HK historical crimes / global mystery cases. Controlled, slow, dramatic monologue,
+    ~250 videos.
+
+- name: "Tsz Shan Monastery 慈山寺"
+  url: "https://www.youtube.com/@tszshanmonastery"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "religious"
+  style: "formal"
+  priority: "high"
+  estimated_hours: 150
+  status: "evaluate"
+  notes: >
+    UNVERIFIED — agy-gemini research 2026-07-28. HK Buddhist masters/guests, teachings +
+    meditation guides. Calm, structured, formal register, pristine studio acoustics,
+    ~400 videos.
+
+- name: "Kowloon City Baptist Church 九龍城浸信會"
+  url: "https://www.youtube.com/@kcbc1234"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "religious"
+  style: "formal"
+  priority: "high"
+  estimated_hours: 2000
+  status: "evaluate"
+  notes: >
+    UNVERIFIED — agy-gemini research 2026-07-28. Traditional Christian church sermons,
+    scripture readings, testimonies. Monologue-heavy, clear enunciation. Massive volume
+    (~3000 videos).
+
+- name: "道教電視頻道 道通天地 (Fung Ying Seen Koon)"
+  url: "https://www.youtube.com/@taoisttv"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "religious"
+  style: "formal"
+  priority: "medium"
+  estimated_hours: 300
+  status: "evaluate"
+  notes: >
+    UNVERIFIED — agy-gemini research 2026-07-28. Taoist philosophy lectures, ritual
+    explanations, historical documentaries. Highly formal, literary Cantonese register,
+    ~500 videos.
+
+- name: "GadgetGang HK"
+  url: "https://www.youtube.com/@GadgetGangHK"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "other"
+  style: "casual"
+  priority: "high"
+  estimated_hours: 400
+  status: "evaluate"
+  notes: >
+    UNVERIFIED — agy-gemini research 2026-07-28. Co-ed HK tech journalist hosts, phone/
+    camera reviews, weekly tech news 科技新G. Heavy English code-switching (tech terms),
+    ~1200 videos.
+
+- name: "FlashingDroid"
+  url: "https://www.youtube.com/@RayMaFlashingDroid"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "other"
+  style: "formal"
+  priority: "medium"
+  estimated_hours: 250
+  status: "evaluate"
+  notes: >
+    UNVERIFIED — agy-gemini research 2026-07-28. HK reviewer Ray Ma, structured
+    smartphone reviews/hardware benchmarking. Clean narration, consistent acoustic
+    conditions, ~800 videos.
+
+- name: "Price.com.hk 香港格價網"
+  url: "https://www.youtube.com/@pricecomhk"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "other"
+  style: "casual"
+  priority: "medium"
+  estimated_hours: 350
+  status: "evaluate"
+  notes: >
+    UNVERIFIED — agy-gemini research 2026-07-28. Various HK hosts, hands-on appliance/
+    smartphone/audio gear reviews, current local slang. Large speaker variety, ~1000
+    videos.
+
+- name: "教仔其實可以好正 (Daniel Ho Positive Discipline)"
+  url: "https://www.youtube.com/@DanielHoPositiveDiscipline"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "talk_show"
+  style: "interview"
+  priority: "high"
+  estimated_hours: 80
+  status: "evaluate"
+  notes: >
+    UNVERIFIED — agy-gemini research 2026-07-28. Father/film-director host Daniel Ho,
+    co-educational interviews on positive parenting, child development. Male-perspective
+    parenting content (corpus previously skewed female for this domain), ~80 episodes.
+
+- name: "米紙 (Rice Paper)"
+  url: "https://www.youtube.com/@ricezi2hk"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "documentary"
+  style: "interview"
+  priority: "high"
+  estimated_hours: 250
+  status: "evaluate"
+  notes: >
+    UNVERIFIED — agy-gemini research 2026-07-28. Documentary-style profile interviews:
+    traditional craftsmen, elderly street vendors, neighborhood residents, odd-job
+    workers. Unrivaled source for elderly accents/non-standard registers, ~600 videos.
+
+- name: "香港的伯高 HKtaxico"
+  url: "https://www.youtube.com/@hktaxico"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "vlog"
+  style: "casual"
+  priority: "high"
+  estimated_hours: 500
+  status: "evaluate"
+  notes: >
+    UNVERIFIED — agy-gemini research 2026-07-28. Active HK cab driver "Paco", POV
+    driving livestreams, passenger anecdotes, "blow-water" chitchat. Raw working-class
+    Cantonese with taxi jargon, long-duration streams, ~800 videos/streams.
+
+- name: "Weekend Taxi Driver 假日的士司機"
+  url: "https://www.youtube.com/@WeekendTaxiDriver"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "vlog"
+  style: "casual"
+  priority: "medium"
+  estimated_hours: 100
+  status: "evaluate"
+  notes: >
+    UNVERIFIED — agy-gemini research 2026-07-28. Part-time HK cab driver, weekly driving
+    vlogs, passenger interaction summaries, industry rants. Natural unscripted
+    working-class speech, ~150 videos.
 
 # ──────────────────────────────────────────────
 # Download Configuration
