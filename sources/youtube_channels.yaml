@@ -3422,8 +3422,195 @@
     vlogs, passenger interaction summaries, industry rants. Natural unscripted
     working-class speech, ~150 videos.
 
+
+# ──────────────────────────────────────────────
+# Female Voice / Women-Hosted Sources (added 2026-07-29)
+# ──────────────────────────────────────────────
+
+- name: "The Do Show (鄭裕玲 Carol Cheng)"
+  url: "https://www.youtube.com/@TheDoShow0909"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "talk"
+  style: "interview"
+  priority: "high"
+  estimated_hours: 40
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-29. Hosted by legendary HK media personality Carol
+    "DoDo" Cheng (鄭裕玲). In-depth celebrity interview/talk show. 50+ episodes, broadcast-grade
+    conversational HK Cantonese. Excellent female voice diversity. Verify channel handle before bulk download.
+
+- name: "Sue Chang (張厚耀)"
+  url: "https://www.youtube.com/@suechangg"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "lifestyle"
+  style: "narration"
+  priority: "high"
+  estimated_hours: 120
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-29. Lifestyle, beauty, family, parenting and travel content.
+    400+ videos, 100% native HK Cantonese female narration. High volume source. Verify
+    channel handle and sample before bulk download.
+
+- name: "嘉盈 Kaying"
+  url: "https://www.youtube.com/@kaying219"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "vlog"
+  style: "casual"
+  priority: "medium"
+  estimated_hours: 30
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-29. Personal vlogs, lifestyle, female talk and
+    challenge shows. 100+ videos, contemporary expressive HK youth Cantonese.
+    Verify channel handle before bulk download.
+
+- name: "Helen To 杜如風"
+  url: "https://www.youtube.com/@HelenToOfficial"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "lifestyle"
+  style: "casual"
+  priority: "medium"
+  estimated_hours: 15
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-29. Popular TV host Helen To (杜如風). Travel,
+    lifestyle, food and personal vlogs. 50+ videos, distinctive humorous HK Cantonese delivery.
+    Verify channel handle before bulk download.
+
+- name: "暴龍媽媽 (Treasure Dragon Mom)"
+  url: "https://www.youtube.com/@TreasureDragonMom"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "parenting"
+  style: "casual"
+  priority: "medium"
+  estimated_hours: 30
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-29. Parenting, family life, HK cooking and vlogs.
+    150+ videos, authentic HK Cantonese mother/domestic speech register.
+    Verify channel handle before bulk download.
+
+# ──────────────────────────────────────────────
+# Cantonese Drama / Radio Drama Sources (added 2026-07-29)
+# ──────────────────────────────────────────────
+
+- name: "商台《18樓C座》(Commercial Radio 881 Drama)"
+  url: "https://www.youtube.com/@cr881903"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "drama"
+  style: "drama"
+  priority: "high"
+  estimated_hours: 1000
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-29. Commercial Radio 881/903 YouTube archive.
+    Contains 《18樓C座》— HK's longest-running radio drama since 1968, plus
+    《口水多過浪花》female-hosted talk show hosted by Carol Cheng (DoDo姐).
+    Extremely high volume of authentic HK Cantonese. Use --match-filter duration > 120.
+    Verify before bulk download; filter out music-only clips.
+
+- name: "粵語有聲戲 (Cantonese Storyteller)"
+  url: "https://www.youtube.com/@CantoneseStoryteller"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "drama"
+  style: "drama"
+  priority: "high"
+  estimated_hours: 300
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-29. Cantonese audio dramas and audiobooks.
+    500+ videos, ~300 hours of multi-character audio plays and novel adaptations.
+    Excellent speaker diversity (multiple characters). Verify channel handle.
+
+- name: "小善說粵語有聲 (Cantonese Audiobooks)"
+  url: "https://www.youtube.com/@cantoneseaudiobooks"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "drama"
+  style: "drama"
+  priority: "high"
+  estimated_hours: 200
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-29. Detective, crime and mystery audio dramas
+    in Cantonese. 300+ videos, radio drama storytelling style.
+    Verify channel handle before bulk download.
+
+- name: "粵語雜貨舖 (Cantonese Drama)"
+  url: "https://www.youtube.com/@user-iu5ux5yq6n"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "drama"
+  style: "drama"
+  priority: "medium"
+  estimated_hours: 100
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-29. Urban legend and mystery radio dramas in HK
+    Cantonese. 200+ videos. Verify channel handle/URL before bulk download.
+
+- name: "衛斯理村 Wesley Village (Ni Kuang Radio Dramas)"
+  url: "https://www.youtube.com/@wesleyvillage"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "drama"
+  style: "drama"
+  priority: "high"
+  estimated_hours: 80
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-29. Classic HK sci-fi radio drama adaptations based on
+    Ni Kuang's (倪匡) Wisely novels. 200+ episodes featuring legendary professional HK voice
+    actors. Broadcast-standard Cantonese. Verify handle before bulk download.
+
+- name: "Listen Watch Learn 聆聽觀看學習 (Radio Drama Archive)"
+  url: "https://www.youtube.com/@ListenWatchLearn_amtb"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "drama"
+  style: "drama"
+  priority: "medium"
+  estimated_hours: 200
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-29. Archive of vintage HK radio dramas.
+    400+ videos, broadcast-standard vintage HK Cantonese. Note: handle may include
+    Buddhist content; filter before bulk download. Verify URL.
+
 # ──────────────────────────────────────────────
 # Download Configuration
+
 # ──────────────────────────────────────────────
 #
 # Applied to all channels in this file by `pipe run ingest.download` (pipeline/nodes/ingest_download.py).

@@ -1890,6 +1890,51 @@ sources:
 # Download Configuration
 # ──────────────────────────────────────────────
 
+# New female-hosted / drama podcast sources added 2026-07-29
+  - name: "Better Together Podcast HK"
+    rss_url: "https://anchor.fm/s/e29a99bc/podcast/rss"
+    source: "podcast"
+    language: "yue"
+    domain: "talk"
+    style: "casual"
+    priority: "high"
+    estimated_hours: 25
+    status: "evaluate"
+    notes: >
+      UNVERIFIED RSS — research 2026-07-29. Apple Podcast ID 1688647039. Co-hosted by
+      HK female celebrities Grace Wong (王君馨), Janice Vidal (衛蘭), Jill Vidal (衛詩),
+      Sherman Chung (鍾舒漫), and Sukie Chung (鍾舒祺). Women's growth, romance and life
+      values. Excellent female voice diversity. Verify RSS URL before activating.
+
+  - name: "港·情·事 廣播劇 (HK Love Stories Radio Drama)"
+    rss_url: "https://open.firstory.me/user/kongstorieshk"
+    source: "podcast"
+    language: "yue"
+    domain: "drama"
+    style: "drama"
+    priority: "medium"
+    estimated_hours: 15
+    status: "evaluate"
+    notes: >
+      UNVERIFIED RSS — research 2026-07-29. Apple Podcast ID 1527848325. Original HK
+      Cantonese radio drama focusing on urban romance and HK life. 30+ episodes.
+      Verify RSS URL (firstory.me format may need /rss suffix).
+
+  - name: "RTHK 廣播劇 (RTHK Radio Drama Archive)"
+    rss_url: "https://podcast.rthk.hk/podcast/item.php?pid=286"
+    source: "rthk"
+    language: "yue"
+    domain: "drama"
+    style: "drama"
+    priority: "high"
+    estimated_hours: 500
+    status: "evaluate"
+    notes: >
+      UNVERIFIED — research 2026-07-29. RTHK official radio drama podcast feed (pid=286).
+      Professional broadcast actors, 1000+ episodes covering wuxia, romance, history, and
+      original drama adaptations. Broadcast-standard HK Cantonese with excellent actor
+      diversity including female leads. Verify feed is active and accessible.
+
 # Applied by `pipe run ingest.download` (pipeline/nodes/ingest_download.py).
 # Policy (2026-07-04, DECISIONS.md "Storage format policy FINALIZED"): podcast RSS
 # enclosures (typically MP3) are saved AS-IS, no ffmpeg conversion — re-encoding an
