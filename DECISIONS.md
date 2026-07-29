@@ -2615,3 +2615,129 @@ representatives; phase 3 is an audio fingerprint, whose design should be merged 
 file-level content hash rather than building two hashers. Also fixes a minor eval leak: 46
 duplicate groups straddled the train/val boundary (53 val segments had their exact audio in
 train).
+
+## 2026-07-29 — Speaker ID v2 Phase A (A4–A6): GPU re-diarize, sidecar-overlap backfill, corpus-wide re-cluster
+
+Full plan: `docs/SPEAKER_ID_V2_PLAN.md`. Closes [[T42]] (Stage 1b fragmenting untagged
+recordings). Does **not** touch [[T41]] (extreme over-merge tail) — different mechanism,
+separately tracked.
+
+### A4 — GPU re-diarize
+
+`pipe run segment.diarize`, two RTX 4090s in parallel, 12,173 raw_id backlog (8,031 requeued
+`legacy_unusable` + 4,142 fresh). **8,848 GPU-diarized + 15 errors, 89,680s (~24.9h wall,
+~12h/GPU as estimated)**, `run_id=segment_diarize_11a312d335ba`. Survived two separate overnight
+machine-suspend events mid-run with zero corruption (auto-resumed cleanly both times — verified
+via log-gap analysis matching the suspend window, `/proc/pid/io` liveness, and `nvidia-smi`
+utilization). Errors were all single-item CUDA OOM on one oversized podcast series
+(胡說八道陳老c), self-healing via the node's anti-join discovery re-offering the failed item
+next run — never worker-fatal.
+
+### A5 — Backfill `segment_turns` via time-overlap (new tool)
+
+New `pipeline/tools/backfill_segment_turns.py` — for segments with a legacy sidecar (has
+`start_sec`/`end_sec` but the tags were all `SPEAKER_UNKNOWN`, so T39 Phase 1's `speaker.turns`
+never wrote a row), match each segment against A4's fresh `diarization_turns` by time overlap;
+assign the turn's `speaker_tag` only when overlap ratio ≥ 0.5, else leave the segment untagged
+(no invented data). Deliberately not VAD-replay (`replay_vad_alignment.py`, A1's tool) — these
+are years-old legacy cuts, replaying VAD against current hyperparameters risks drift; overlap
+against pre-existing sidecar timing sidesteps that.
+
+15 new tests (`tests/test_backfill_segment_turns.py`), full suite 649/649 no regressions.
+`--limit 100 --dry-run` safety-gate sample: 95.4% assign rate, clear of the plan's 70% floor.
+Full corpus-wide run, ~91s: **8,035 raw_ids, 797,406 segments, 797,363 (100.0%) got timing
+backfilled, 747,597 (93.8%) got a real speaker tag**; 4 raw_ids had no sidecar at all.
+
+Known, accepted non-idempotency: a segment whose best overlap never clears the 0.5 ratio gets no
+`segment_turns` row and no completion marker (unlike A2's `recording_turns_scan`), so it is
+re-offered by `DISCOVER_SQL` on every future run. Accepted because re-attempting is a JSON read
++ in-memory scan, not a GPU/audio-decode cost.
+
+### A6 — Corpus-wide `speaker.cluster` re-run
+
+`pipe run speaker.cluster`, no source filter: 1,241,586 segments → **21,943 speakers** (119,648
+groups), 648s. Stage 2 auto-fell back to per-source-then-cross-source linking (119,648 groups >
+`STAGE2_MAX_GROUPS_EXACT=90000`) — the fallback path plan §5 already designed for, not an error.
+
+**Acceptance metric — distinct `speaker_id` per untagged recording** (recordings whose legacy
+sidecar had zero real tags, i.e. `recording_turns_scan.provenance IN ('no_real_tags',
+'no_sidecar')`, 8,582 recordings / 861,630 segments per the plan's population table), podcast
+source, compared against the T40-era baseline (itself already one improvement cycle past T42's
+original 8/28/119):
+
+| | T40 baseline | A6 |
+|---|---|---|
+| p50 | 7 | **4** |
+| p90 | 23 | **7** |
+| max | 50 | **16** |
+
+Missed the plan's soft target (median 1–3) by one unit, but did not trigger the plan's own
+written abort condition (">5 → stop, report, do not jump to Phase D as a fix") and represents a
+large real reduction in the fragmentation T42 originally flagged. **Owner decision 2026-07-29:
+accept 4 as reasonable, proceed to Phase B** — the "1–3" figure was always a heuristic
+assumption about typical episode speaker-count, not measured ground truth, and the shape of the
+distribution (large p90/max drop alongside the p50 drop) is consistent with most episodes now
+being close to correct and a shrinking tail still fragmenting, not a uniform miss.
+
+**Full-corpus distinct `speaker_id` total moved only 21,930 → 21,943** (~flat, +0.06%), against
+the plan's expectation of a "significant" drop. This number cannot by itself distinguish "no
+real change" from "two opposite corrections of similar size cancelling out" — over-splitting
+within a recording (which the p50/p90/max metric above independently confirms improved
+substantially) pushes the total down, while A5's newly-tagged segments moving from unconstrained
+Stage-1b groups into cannot-link-constrained Stage-1a groups (T40's fix: two same-recording
+tagged groups may never merge into one global speaker, since diarization already proved they're
+different people) can correctly *prevent* a merge Stage 2 might otherwise have made, pushing the
+total back up. Both directions are plausible corrections, not evidence of stagnation, but this
+was **not independently confirmed** — the `speakers` table is overwritten in place on each
+recompute (no snapshot of the pre-A6 mapping was kept, and `task_runs` stores only run-level
+summary counts), so no direct churn/diff was possible. Left as an open question rather than
+chased further, per owner instruction.
+
+`pipe catalog verify` 17/17 PASS before and after. `pytest tests/` 649/649 throughout.
+
+**Next**: Phase B (`manifest.build` gains a `speaker_id_local` field derived from
+`segment_turns`, semantically distinct from and never falling back to the global `speaker_id`).
+
+## 2026-07-29 — Speaker ID v2 Phase B: `speaker_id_local` manifest field
+
+Full design: `docs/SPEAKER_ID_V2_PLAN.md` §5. All four rollout decisions asked of and answered
+by the owner: `_assign_ref_audio()` left unchanged (global `speaker_id` only, no
+`speaker_id_local` involvement); canto-tts notified via a new standalone handoff doc in that
+repo rather than a hand-off-and-forget; manifest re-exported immediately in the same session;
+schema doc kept to the existing terse per-field style, no new semantic-contract table.
+
+**Implementation**: `MANIFEST_DISCOVER_SQL` gained a `LEFT JOIN segment_turns st ON s.id =
+st.id` plus `s.recording_key, st.speaker_tag` in the SELECT (appended at the end, so every
+existing positional row-unpack elsewhere in the test suite kept working except one negative
+index in `test_discover_joins_pause_plan_when_present`, fixed `[-5]` → `[-7]`).
+`build_entry()` derives `speaker_id_local = f"{recording_key}#{speaker_tag}" if speaker_tag
+else None`. 3 new tests, full suite 652/652.
+
+**Owner-resolved design conflict**: the field is genuinely `None`/JSON `null` when a segment
+has no `segment_turns` row — this collides with `docs/MANIFEST_SCHEMA.md`'s pre-existing "No
+null values" JSONL format rule (empty string / 0.0 sentinels only). Flagged to the owner
+before the corpus-wide export rather than silently picking a side; **owner decision: keep the
+literal null** (a meaningful third state — "not diarization-evidenced" — that neither an
+empty-string sentinel nor omitting the key would represent correctly), and the format-rule
+line itself now documents this as its one intentional exception.
+
+**Gotcha discovered while re-exporting**: `pipe run manifest.build` does **not** write any
+files — it's an in-memory compute-and-summarize step (`run_manifest_build`); `metadata/
+manifest.jsonl` is only ever written by `manifest.export` (`run_manifest_export`). First
+export attempt via `manifest.build` produced a plausible-looking summary line and silently
+left the on-disk file untouched, with the new field absent — caught by checking the actual
+file content rather than trusting the log line. Re-ran with `manifest.export`. Documented in
+`.claude/skills/corpus-pipeline/SKILL.md`'s node table to prevent a repeat.
+
+**Corpus-wide re-export result**: 699,164 entries (unchanged from T43 dedup), 1,586.7h,
+6,937 manifest-eligible speakers (up from 6,458 pre-A6, reflecting A6's recluster).
+**667,021/699,164 (95.4%) entries carry a non-null `speaker_id_local`**, matching the
+pre-implementation estimate computed against `segment_turns` coverage. `pipe catalog verify`
+17/17 PASS, `pipe run report.build` 10/10 criteria PASS (overall=READY).
+
+**canto-tts handoff**: new file `~/Documents/canto-tts/docs/SPEAKER_ID_LOCAL_HANDOFF.md`
+(pipeline → engine direction, mirrors the existing engine → pipeline handoff docs in that
+repo's `docs/`) + a one-line addition to that repo's `docs/CONTROL_CONSUMPTION_CONTRACT.md`
+field table. No action required on canto-tts's side; the field is opt-in.
+
+**Next**: Phase C (recalibration) — see plan doc §6, blocked on nothing but owner sequencing.

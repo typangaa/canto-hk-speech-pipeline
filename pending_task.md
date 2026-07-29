@@ -109,6 +109,12 @@ Source: round-2 post-execution review of `docs/archive/PIPELINE_REVIEW_2026-07-1
 
 ### T41. Speaker over-merge: the extreme tail survives threshold calibration (found 2026-07-26)
 
+- **⚠️ Update 2026-07-29: `speaker_id` values below are STALE.** A6 (`docs/SPEAKER_ID_V2_PLAN.md`,
+  see `DECISIONS.md` 2026-07-29) re-ran `speaker.cluster` corpus-wide for an unrelated reason
+  (fixing [[T42]]) — 21,930 → 21,943 total speakers, IDs reassigned. `spk_000174` /
+  `spk_000589` / `spk_000007` / `spk_001013` / `spk_000377` etc. below no longer necessarily
+  point at the same real-world clusters. Re-run the T41 measurement queries against the current
+  catalog before acting on any specific ID named here.
 - **⚠️ Update 2026-07-26 (measured — this entry as originally written overstates the problem
   by roughly 4×; read this before acting on anything below).** A live-catalog audit of all 25
   speakers with >400 recordings splits the "tail" into three unrelated populations:
@@ -166,21 +172,9 @@ Source: round-2 post-execution review of `docs/archive/PIPELINE_REVIEW_2026-07-1
   training directly (`docs/REF_AUDIO_SPEAKER_ID_HANDOFF.md` §6). Not a blocker; a real defect.
 - **Depends on**: nothing. Full context in `DECISIONS.md` 2026-07-26 (T40).
 
-### T42. Stage 1b still fragments untagged recordings (found 2026-07-26)
-- **What**: T40's looser Stage-1b threshold improved this (distinct `speaker_id` per untagged
-  recording, p50/p90/max: 8/28/119 → 7/23/50) but did not solve it. **A median of 7 distinct
-  `speaker_id`s per untagged podcast episode is still implausible** — most episodes have 1–3
-  speakers. 69.4% of the corpus is untagged, so this is the dominant over-split driver.
-- **Root suspicion, unverified**: Stage 1b runs `AgglomerativeClustering` over *raw segment*
-  embeddings, where EER is 5.92% — an order of magnitude noisier than the pooled group space
-  (1.95%). A per-recording pass is exactly where pooling can't help, because there is nothing
-  to pool yet. Options worth measuring: run diarization over the untagged recordings so they
-  take path 1a instead (expensive but principled — it is the only path that produces real
-  evidence), or a two-round 1b (cluster, pool, re-cluster the pooled sub-centroids).
-- **Note**: the "261 single-tag recordings → ratio 1.000" figure in `DECISIONS.md` 2026-07-26
-  is **not** evidence against this — those 261 recordings are 100% tagged, so the result is
-  structural. There is currently *no* ground truth measuring 1b over-split directly.
-- **Depends on**: nothing. Related to [[T41]] only in that both move `speaker_id` quality.
+(T42 done 2026-07-29, see Done section — Speaker ID v2 Phase A ran the "run diarization over
+the untagged recordings so they take path 1a instead" option this entry called expensive but
+principled)
 
 (T23 done 2026-07-18, see Done section)
 
@@ -198,6 +192,27 @@ Source: round-2 post-execution review of `docs/archive/PIPELINE_REVIEW_2026-07-1
 - **How**: add a content-hash column on `segments`; compute on new writes, backfill the
   rest slowly (io-bound, can run in background).
 - **Effort**: small design, long backlog fill (618k+ files); low priority.
+
+### T44. Gender labeling — schema advertises it, nothing populates it (found 2026-07-29)
+- **What**: `docs/MANIFEST_SCHEMA.md` documents `gender` as a `male`/`female`/`unknown` enum
+  ("may be inferred from speaker clustering, program metadata"), but the corpus has **never
+  had it populated** — verified live: `speakers.gender` is `'unknown'` for all 1,241,586 rows
+  (`speaker.cluster` hardcodes the literal string, never classifies anything — see
+  `pipeline/nodes/speaker.py:1330`); `segments.gender` (legacy) is `NULL` for 786,311 rows and
+  `'unknown'` for the rest — zero rows anywhere have a real `male`/`female` value. Already
+  flagged once, narrowly, in `docs/REF_AUDIO_SPEAKER_ID_HANDOFF.md` §2.4 ("both sides have no
+  real gender signal") when deciding `ref_audio`'s source column didn't matter — this entry is
+  the general tracking item.
+- **Owner decision 2026-07-29**: defer — not blocking Speaker ID v2 Phase B or anything else
+  in flight. Logged here rather than acted on.
+- **How, if picked up** (owner's stated preference, not yet decided as final): per-speaker
+  classification with a pretrained gender model (e.g. a wav2vec2/ECAPA-based classifier) run
+  once per clustered `speakers.speaker_id` (~21,943 inferences), then propagated to every
+  segment under that speaker — cheap relative to per-segment (would be ~1.24M inferences) and
+  consistent with how `speaker.cluster` already treats `speaker_id` as the unit of identity.
+  Model choice, `speakers.gender` write path, and whether to also backfill legacy
+  `segments.gender` are all undecided.
+- **Depends on**: nothing. Independent of [[T41]]/[[T42]]/Speaker ID v2 Phase B/C/D.
 
 (T15 — see Done section: fully drained, 2026-07-17)
 
@@ -356,6 +371,9 @@ Schedule into P6 proper:   T9 (depends on T1), T10 (merge design with T43's laye
                            live-validation, T43 phase 2 (MinHash over group representatives)
 Pulled by training needs:  T13
 ```
+(2026-07-29: **T42 is DONE** — Speaker ID v2 Phase A (A4–A6), see Done section. Note this ran
+independently of, and does not replace, the scope-reduced T41 measurement below — T41's
+speaker_ids are now stale from A6's recluster and need re-measuring before acting on them.)
 (2026-07-26: **T43 is DONE** — 47,529 duplicated segments removed, manifest 746,474 → 699,164
 entries / 1,689.0h → 1,586.7h. Phase C's per-speaker/per-program hour distributions must now
 be re-read from the CURRENT manifest, not from any figure quoted before this date. The
@@ -376,6 +394,28 @@ the prior 2026-07-17 update; see Done section for what actually landed and when.
 ## Done
 
 > Entries dated 2026-07-16 and earlier rotated out to `DECISIONS.md` (2026-07-19 cleanup pass) to keep this file to the recent working window — same rotation `PROGRESS.md` uses. Full history is in `DECISIONS.md`, chronological, nothing lost.
+
+### T42. Stage 1b fragments untagged recordings — done 2026-07-29 (Speaker ID v2 Phase A)
+
+- **Full write-up**: `DECISIONS.md` 2026-07-29 "Speaker ID v2 Phase A (A4–A6)"; plan doc
+  `docs/SPEAKER_ID_V2_PLAN.md`.
+- **Fix**: not a Stage 1b algorithm change — took the "run diarization over the untagged
+  recordings so they take path 1a instead" option this entry originally flagged as expensive.
+  A4 GPU-re-diarized the 12,173-raw_id backlog (8,848 done, 89,680s, two RTX 4090s); A5 (new
+  tool `pipeline/tools/backfill_segment_turns.py`) backfilled `segment_turns` for 747,597/797,406
+  (93.8%) segments via time-overlap against the fresh diarization turns; A6 re-ran
+  `speaker.cluster` corpus-wide (1,241,586 segs → 21,943 speakers).
+- **Result**: untagged podcast episode distinct `speaker_id` p50/p90/max: **7/23/50 → 4/7/16**.
+  Missed the plan's soft target (p50 1–3) by one unit; did not trigger the plan's own written
+  abort condition (p50 > 5). **Owner decision 2026-07-29: accept 4 as reasonable**, proceed to
+  Phase B rather than iterate further on Stage 1b/2 thresholds.
+- **Open question, not chased**: full-corpus distinct `speaker_id` barely moved (21,930 →
+  21,943) against the plan's expectation of a "significant" drop — plausibly two opposite
+  corrections (less over-split within-recording, less over-merge across recordings via A5's new
+  cannot-link-constrained groups) cancelling out, but unconfirmed — no pre-A6 snapshot existed
+  to diff against. See DECISIONS.md entry for full reasoning.
+- **Depends on**: nothing further. [[T41]]'s speaker_ids are now stale from this recluster —
+  see that entry's 2026-07-29 update.
 
 ### T43. Repeated-boilerplate / duplicate-audio gate — new `dedup.scan` node — done 2026-07-26
 
