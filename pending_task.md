@@ -109,17 +109,20 @@ Source: round-2 post-execution review of `docs/archive/PIPELINE_REVIEW_2026-07-1
 
 ### T41. Speaker over-merge: the extreme tail survives threshold calibration (found 2026-07-26)
 
-- **⚠️ Update 2026-07-29: `speaker_id` values below are STALE (now twice over).** A6
-  (`docs/SPEAKER_ID_V2_PLAN.md`, see `DECISIONS.md` 2026-07-29) re-ran `speaker.cluster`
-  corpus-wide for an unrelated reason (fixing [[T42]]) — 21,930 → 21,943 total speakers, IDs
-  reassigned. Then Phase C (same day, same DECISIONS.md date) raised `stage2_merge_cosine`
-  0.688 → 0.80 (a min-segment gate was also tried and reverted same-day — see that entry),
-  moving the total 21,943 → **31,494**, reassigning IDs again. `spk_000174` / `spk_000589` /
-  `spk_000007` / `spk_001013` / `spk_000377` etc. below no longer point at the same real-world
-  clusters at all. Re-run the T41 measurement queries against the current catalog before acting
-  on any specific ID named here — and note the intruder-gap proxy's baseline FAR has also moved
-  (Stage 2 now runs stricter, 0.80 vs 0.688), so the "measured FAR 0.99%" chaining argument
-  below (§ "Why a threshold can't fix it") needs re-checking against the new operating point too.
+- **✅ Re-measured 2026-07-29 against the Phase C (0.80) state — tail confirmed structural, not
+  threshold-driven. Full detail in `DECISIONS.md` 2026-07-29 "T41 re-measurement..."; summary:**
+  group-level FAR at 0.80 measured at **0.01%** (was 0.99% @ 0.688, ~99× drop), yet the extreme
+  tail barely moved: speakers >100 recordings 123→**120** (marginal improvement), speakers >500
+  recordings 22→**26** (slightly worse), max recordings under one `speaker_id` 2,189→**2,177**
+  (flat). A 99× FAR reduction that doesn't dent the tail rules out "raise the threshold more" as
+  a fix outright — only the structural candidate fixes below remain viable. The per-program
+  intruder-gap proxy this entry originally used is now unusable (`segments.program` coverage
+  decayed to 41%; among the >400-recording cohort only 2/33 speakers even have 2 distinct
+  non-null program values) and should not be revived without a better grouping key. No ground
+  truth listening pass done yet — `spk_000658` (2,177 recordings, current largest) is the best
+  first spot-check candidate. **`spk_000174` / `spk_000589` / `spk_000007` / `spk_001013` /
+  `spk_000377` etc. below are STALE ids from before both A6 and Phase C reassigned everything —
+  do not act on those specific ids.**
 - **⚠️ Update 2026-07-26 (measured — this entry as originally written overstates the problem
   by roughly 4×; read this before acting on anything below).** A live-catalog audit of all 25
   speakers with >400 recordings splits the "tail" into three unrelated populations:
@@ -154,13 +157,15 @@ Source: round-2 post-execution review of `docs/archive/PIPELINE_REVIEW_2026-07-1
   **22 `speaker_id`s still span more than 500 distinct recordings, the largest covering
   2,189**; max distinct programs under one `speaker_id` actually rose slightly, 667 → 694.
 - **Why a threshold can't fix it**: this is average-linkage **chaining**, a different
-  mechanism from the operating point. Stage 2 now runs at a measured FAR of 0.99%, but ~1% of
-  a ~2.5-billion-pair space is still a large absolute number of false accepts available to
-  chain a cluster through, one merge at a time. The `STAGE2_MAX_GROUPS_EXACT` fallback's
-  two-level (per-source → cross-source) rollup adds its own approximation on top. Raising the
-  threshold further would buy tail suppression at a steep over-split cost (the measured curve:
-  FAR 0.1% costs FRR 4.39%, roughly double 0.688's).
-- **Candidate fixes** (structural, pick after measuring — not yet decided):
+  mechanism from the operating point. Stage 2 ran at a measured FAR of 0.99% @ 0.688; **now
+  confirmed empirically** (2026-07-29 re-measurement, `DECISIONS.md` same date) — Phase C's
+  0.80 threshold measures FAR 0.01% (a ~99× drop) and the tail still didn't shrink (>500
+  recordings 22→26). Raising the threshold further has no more room to plausibly help; it is
+  ruled out, not just "would cost FRR". The `STAGE2_MAX_GROUPS_EXACT` fallback's two-level
+  (per-source → cross-source) rollup is the remaining structural suspect on top of chaining
+  itself.
+- **Candidate fixes** (structural, pick after measuring — threshold-based options now ruled
+  out by the 2026-07-29 re-measurement, not yet decided among the rest):
   1. A cluster-size / recording-count cap that re-splits any cluster past it (cheap, blunt).
   2. A second pass that re-clusters over-large clusters at a stricter local threshold
      (targeted; only touches the tail).
@@ -170,8 +175,11 @@ Source: round-2 post-execution review of `docs/archive/PIPELINE_REVIEW_2026-07-1
   4. Switch linkage from `average` to something chaining-resistant (`complete`), then
      re-derive the operating point — the current constant would not transfer.
 - **How to measure**: `pipeline/tools/speaker_calibration_probe.py` for the operating point;
-  the tail metrics above are plain catalog queries (recordings-per-speaker,
-  programs-per-speaker, per-program mean `centroid_cosine` within a speaker).
+  the tail metrics above are plain catalog queries (recordings-per-speaker via
+  `segments.recording_key`). The original per-program `centroid_cosine` gap proxy
+  (`segments.program`) is retired as of 2026-07-29 — coverage decayed to 41% and no longer
+  discriminates; a per-`recording_key` mean-cosine gap was measured as a same-day substitute
+  but is not calibrated against the old ">0.15" cut point (see `DECISIONS.md` 2026-07-29).
 - **Impact if left**: bounded. canto-tts applies its own ECAPA cos ≥ 0.70 gate when building
   pairs, so an over-merged `speaker_id` costs them candidate-pool purity rather than poisoning
   training directly (`docs/REF_AUDIO_SPEAKER_ID_HANDOFF.md` §6). Not a blocker; a real defect.

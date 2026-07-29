@@ -2830,3 +2830,69 @@ plan §6.3, not started. AS-Norm (group-level EER 0.75% → 0.59%) also still de
 bottleneck after re-measurement — not triggered. T41 (over-merge tail) needs re-measurement
 against this new 31,494-speaker state before any action (its recorded speaker_ids are from
 before A6, doubly stale now). No further phase queued; awaiting owner direction.
+
+## 2026-07-29 — T41 re-measurement against Phase C's 0.80 operating point: tail confirmed structural, not threshold-driven
+
+**Trigger**: Phase C raised `stage2_merge_cosine` 0.688 → 0.80 and reassigned every
+`speaker_id`, so T41's recorded ids (`spk_000174` etc.) and its "measured FAR 0.99%" chaining
+argument were both stale per the warning left in `pending_task.md`. Re-ran the tail-size
+queries and `pipeline/tools/speaker_calibration_probe.py` against the live post-Phase-C
+catalog to check whether the stricter threshold moved the extreme over-merge tail.
+
+**Group-level FAR at the new operating point, measured**: 0.80 now gives **FAR 0.01%** / FRR
+3.85% (was FAR 0.99% / FRR 2.28% at 0.688) — a ~99× drop in the measured pairwise false-accept
+rate. EER itself sits at 0.72% @ threshold 0.640, so 0.80 is deep in FRR-dominated territory,
+about as purity-biased an operating point as this trial set can express.
+
+**Tail size, measured** (recording-key join, `speakers` × `segments`, corpus-wide):
+
+| Metric | v1 (0.55) | v2 (0.688, T40/T41) | v3 (0.80, Phase C, now) |
+|---|---|---|---|
+| Speakers spanning > 100 recordings | 173 | 123 | **120** |
+| Speakers spanning > 400 recordings | — | 25 (T41's original cohort) | **33** |
+| Speakers spanning > 500 recordings | — | 22 | **26** |
+| Max recordings under one `speaker_id` | — | 2,189 | **2,177** |
+
+**Conclusion: the extreme tail did not move with the threshold, in either direction.** The
+bulk metric (>100 recordings) improved marginally (123→120); the truly extreme tail
+(>500 recordings) got *slightly larger* (22→26) despite the pairwise FAR collapsing 99×. A
+threshold that suppresses false-accepts by two orders of magnitude and still doesn't dent the
+tail is about as clean a confirmation as this system can produce of the existing diagnosis in
+`pending_task.md`: the tail is average-linkage **chaining** (plus the `STAGE2_MAX_GROUPS_EXACT`
+per-source→cross-source fallback's own rollup approximation), a mechanism the pairwise
+genuine/impostor operating point cannot reach at all. **This retires candidate fixes framed as
+"raise the threshold further" outright** — there is no threshold left to try that would plausibly
+help; only the structural options (cluster-size cap, targeted re-split pass, genuinely global
+Stage 2, or `complete` linkage) remain on the table, unchanged from T41's original list.
+
+**The per-program intruder-gap proxy T41 originally used (cosine gap > 0.15 across a
+speaker's distinct `segments.program` values) is no longer usable and should be retired as a
+tracking metric.** Checked directly: among the 33 speakers with >400 recordings, only 2 have
+even 2 distinct non-null `program` values, and both gaps are small (0.11, 0.07) — not because
+the tail improved, but because `segments.program` coverage has decayed to 41% corpus-wide
+(510,736 / 1,241,610) and, for these specific heavy speakers, collapses to a single non-null
+value covering the great majority of their segments (the rest NULL and invisible to a
+`COUNT(DISTINCT program)`/`GROUP BY program` query). This is the same failure mode already
+flagged once for `spk_015854` in the T40 entry (a field artifact, not a speaker-quality
+signal), now generalized: `program` is not a reliable grouping key for this diagnostic
+anymore. A same-day **substitute measured instead**: per-`recording_key` (100% coverage,
+`segments.recording_key`) mean `centroid_cosine`, gap = max − min across a speaker's
+recordings. All 33 heavy speakers show gap > 0.13 (most > 0.2, up to 0.76 for the single
+worst offender, 2,177-recording `spk_000658`) — but this is a *stricter*, differently-scaled
+metric than the retired program-level one (recording-level spread is expected to be wider
+than program-level spread even for a correctly-clustered prolific host, since individual
+episodes vary more in recording condition than whole programs do), so its absolute numbers are
+**not directly comparable to the old ">0.15" program-level threshold** and should not be read
+as "33 speakers now show an intruder signature." It is recorded here as a same-scope
+alternative for future tail-tracking, not as a calibrated verdict.
+
+**Not verified, same caveat as the original entry**: no ground-truth listening pass was done
+this round either. `spk_000658` (2,177 recordings, largest recording-key spread) is the
+single best candidate to spot-check first if/when someone does the ~10-minute listen.
+
+**Owner decision**: none yet — this is a measurement-only pass, reported for direction. No
+`speaker.py`/schema/threshold changes made.
+
+**Depends on**: [[T40]], [[T41]] (original), Speaker ID v2 Phase C (this session, same date,
+above). Supersedes T41's stale 2026-07-26 speaker-id-level detail; does not supersede its
+candidate-fix list, which stands unchanged.
