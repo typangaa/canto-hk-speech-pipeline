@@ -731,7 +731,11 @@ def _centroid_cosines(emb_norm: np.ndarray, labels: np.ndarray) -> np.ndarray:
         idx = labels == c
         centroid = normalize(emb_norm[idx].mean(axis=0, keepdims=True))[0]
         cosines[idx] = emb_norm[idx] @ centroid
-    return cosines
+    # Singleton clusters (a point against its own renormalized centroid)
+    # should be exactly 1.0, but float32 embeddings normalized through
+    # float64 math can overshoot by ~1e-7 -- clip so callers (and the
+    # `speakers.centroid_cosine >= -1 AND <= 1` invariant) never see that.
+    return np.clip(cosines, -1.0, 1.0)
 
 
 def stage1_within_recording(
@@ -943,6 +947,19 @@ def _enforce_cannot_link(
 # centroids across sources (a much smaller N -- one row per final per-source
 # speaker, not per recording-speaker group).
 STAGE2_MAX_GROUPS_EXACT = 90_000
+
+# Phase C (2026-07-29, docs/SPEAKER_ID_V2_PLAN.md §6.3 option (a)): a
+# ParsVoice-convention min-segment gate (>=100 combined segments required for
+# a Stage 2 merge) was implemented and corpus-wide tested alongside the 0.80
+# threshold below, then REVERTED same-day after measurement showed no usable
+# operating point: gate=5/10/30/100 gave 37,769/45,032/54,027/61,004 final
+# speakers (vs 21,943 at the old 0.688 threshold with no gate) -- roughly
+# linear in the gate value with no plateau, because most real speakers in
+# this corpus never accumulate 100 lifetime segments regardless of how many
+# recordings they appear in, so the gate was closer to a near-binary
+# on/off switch than a tunable calibration knob. See DECISIONS.md 2026-07-29
+# for the full 6-point comparison table. Only the threshold change (0.80,
+# +43.5% speakers vs 0.688) was kept.
 
 
 def _exact_cannot_link_cluster(
