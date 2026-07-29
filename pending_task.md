@@ -109,12 +109,17 @@ Source: round-2 post-execution review of `docs/archive/PIPELINE_REVIEW_2026-07-1
 
 ### T41. Speaker over-merge: the extreme tail survives threshold calibration (found 2026-07-26)
 
-- **⚠️ Update 2026-07-29: `speaker_id` values below are STALE.** A6 (`docs/SPEAKER_ID_V2_PLAN.md`,
-  see `DECISIONS.md` 2026-07-29) re-ran `speaker.cluster` corpus-wide for an unrelated reason
-  (fixing [[T42]]) — 21,930 → 21,943 total speakers, IDs reassigned. `spk_000174` /
-  `spk_000589` / `spk_000007` / `spk_001013` / `spk_000377` etc. below no longer necessarily
-  point at the same real-world clusters. Re-run the T41 measurement queries against the current
-  catalog before acting on any specific ID named here.
+- **⚠️ Update 2026-07-29: `speaker_id` values below are STALE (now twice over).** A6
+  (`docs/SPEAKER_ID_V2_PLAN.md`, see `DECISIONS.md` 2026-07-29) re-ran `speaker.cluster`
+  corpus-wide for an unrelated reason (fixing [[T42]]) — 21,930 → 21,943 total speakers, IDs
+  reassigned. Then Phase C (same day, same DECISIONS.md date) raised `stage2_merge_cosine`
+  0.688 → 0.80 (a min-segment gate was also tried and reverted same-day — see that entry),
+  moving the total 21,943 → **31,494**, reassigning IDs again. `spk_000174` / `spk_000589` /
+  `spk_000007` / `spk_001013` / `spk_000377` etc. below no longer point at the same real-world
+  clusters at all. Re-run the T41 measurement queries against the current catalog before acting
+  on any specific ID named here — and note the intruder-gap proxy's baseline FAR has also moved
+  (Stage 2 now runs stricter, 0.80 vs 0.688), so the "measured FAR 0.99%" chaining argument
+  below (§ "Why a threshold can't fix it") needs re-checking against the new operating point too.
 - **⚠️ Update 2026-07-26 (measured — this entry as originally written overstates the problem
   by roughly 4×; read this before acting on anything below).** A live-catalog audit of all 25
   speakers with >400 recordings splits the "tail" into three unrelated populations:

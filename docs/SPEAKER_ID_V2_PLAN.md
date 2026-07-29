@@ -1,6 +1,6 @@
 # Speaker ID v2 — diarization backfill、雙 speaker_id 欄位、重新校準
 
-> **狀態**:Phase A(A1–A6)DONE 2026-07-29。而家 IMPLEMENTING Phase B。
+> **狀態**:Phase A(A1–A6)+ Phase B + Phase C 全部 DONE 2026-07-29。
 > **覆蓋**:`pending_task.md` T42(Stage 1b fragmentation,已於 A6 done)+ 由 T42 調查引伸出嚟嘅
 > 三個新發現。
 > **前置**:T39 Phase 1/2(recording linkage、兩段式 clustering)、T40(雙 threshold)已 landed。
@@ -266,7 +266,7 @@ ground truth),唔再迭代 Stage 1b/2 threshold,直接進入 Phase B。** 完整
 
 ---
 
-## 6. Phase C — 重新校準(balanced)
+## 6. Phase C — 重新校準(balanced)—— **DONE 2026-07-29**
 
 ### 6.1 現有 ground truth 唔夠 —— 要先造
 
@@ -305,6 +305,38 @@ Stage 1(`stage1_split_cosine`)照 6.2 用擴大咗嘅 trial set 重新量,呢個
 
 `metadata/labels/speaker_calibration.json` bump 到 v3,`supersedes` block 記低 v2 嘅
 YouTube-absent 偏差同新舊數字對比。
+
+### 6.5 實測結果 + owner 決定(2026-07-29)
+
+Stage 1 重新量(6.2,真 balanced,冇爭議):segment-level EER 6.05% → **3.43%**
+(threshold 0.461 → **0.479**)。落地,corpus-wide 生效。
+
+Stage 2 owner 先揀 (a)(threshold 0.80 + min-segment gate ≥100),兩樣都落地並全 corpus
+測試,結果同預期差好遠:
+
+| 方案 | threshold | min-seg gate | 全 corpus speaker 總數 | vs T40/A6(21,943) |
+|---|---|---|---|---|
+| A6 baseline | 0.688 | 冇 | 21,943 | — |
+| 淨 threshold | **0.80** | 冇 | 31,494 | +43.5% |
+| threshold + gate=5 | 0.80 | 5 | 37,769 | +72.1% |
+| threshold + gate=10 | 0.80 | 10 | 45,032 | +105.3% |
+| threshold + gate=30 | 0.80 | 30 | 54,027 | +146.2% |
+| threshold + gate=100(plan 字面) | 0.80 | 100 | 61,004 | +178.0% |
+
+Gate 門檻值同 speaker 總數幾乎線性上升,**冇一個 sweet spot**——即使 gate=5(理論上好寬鬆)
+都已經令 speaker 數 +72%。根因:final cluster size 分布顯示 97–99% 嘅 speaker 本身
+lifetime segment 數就少過 100(甚至少過 30),唔關佢跨幾多個 recording 出現——min-segment
+gate 對呢個 corpus(大部分 speaker 都係低 airtime 嘅 guest/來電者)嚟講表現得似一個近乎
+binary 嘅開關,唔係一個可以微調嘅 calibration 參數。Podcast 嘅 acceptance metric(4.A6 用
+嗰個)喺全部 6 個方案都係 4/7/23~26 幾乎冇變——呢個 metric 量嘅係 Stage 1b 效應,同 Stage 2
+完全獨立,對呢次嘅問題完全冇偵測力。
+
+**Owner 最終決定**:淨係採用 threshold=0.80(21,943 → 31,494,+43.5%),**min-segment gate
+完全 revert**(code、test、calibration JSON 欄位全部移除,`pipeline/nodes/speaker.py` 保留一段
+comment 記低呢次實驗同 revert 原因)。全 corpus 重新 `speaker.cluster`,manifest re-export:
+699,164 entries(count/hours/tier 分布不變,純 speaker_id 重新分配),manifest-eligible
+speakers 6,937 → **10,504**。`pipe catalog verify` 17/17 PASS,`report.build` 10/10 PASS,
+overall=READY。完整 6 點比較表 + 診斷細節見 `DECISIONS.md` 2026-07-29。
 
 ---
 

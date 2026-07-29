@@ -2741,3 +2741,92 @@ repo's `docs/`) + a one-line addition to that repo's `docs/CONTROL_CONSUMPTION_C
 field table. No action required on canto-tts's side; the field is opt-in.
 
 **Next**: Phase C (recalibration) — see plan doc §6, blocked on nothing but owner sequencing.
+
+## 2026-07-29 — Speaker ID v2 Phase C: recalibration, a min-segment gate that didn't work, and revert
+
+**Stage 1 recalibration (uncontested)**: re-ran `pipeline/tools/speaker_calibration_probe.py`
+against the post-Phase-A catalog. Trial set grew 6,785 → **53,447** recording-speaker groups
+(7.9x, Phase A's `segment_turns` backfill) and included YouTube for the first time (v2's trial
+set was YouTube-absent). Segment-level EER dropped 6.05% → **3.43%** (threshold 0.461 →
+**0.479**); group-level EER dropped 1.95% → 0.75% (threshold 0.663 → 0.638). `stage1_split_cosine`
+recalibrated to the new EER point (0.479) — same methodology as v2, no owner disagreement.
+
+**Stage 2 owner decision (plan §6.3)**: rather than trust the new group-level EER point (the
+trial set's genuine pairs are still same-recording-drawn, structurally optimistic — see the
+probe's own `known_bias` note, unchanged since v2), owner chose option (a): a ParsVoice-
+convention conservative prior — `stage2_merge_cosine` raised 0.688 → **0.80**, plus a new
+`MIN_SEGMENTS_FOR_MERGE=100` gate (`pipeline/nodes/speaker.py`'s `_enforce_min_segment_gate`,
+a post-clustering pass: any final Stage 2 cluster whose combined segment count across all its
+member groups is under the threshold gets split back into singletons — approximate relative to
+a true per-merge-step gate, since sklearn's `AgglomerativeClustering` gives no hook to gate
+individual merge steps, but conservative-safe: it can only reject a merge sklearn produced,
+never create one it wouldn't have).
+
+**Both implemented, tested (9 new unit tests, `tests/test_speaker_node.py`), and run corpus-wide.
+Result was far more extreme than the plan's qualitative "under-merge bias" framing implied**:
+
+| variant | threshold | gate | total speakers | vs A6 (21,943) |
+|---|---|---|---|---|
+| A6 baseline | 0.688 | none | 21,943 | — |
+| threshold only | 0.80 | none | 31,494 | +43.5% |
+| threshold + gate=5 | 0.80 | 5 | 37,769 | +72.1% |
+| threshold + gate=10 | 0.80 | 10 | 45,032 | +105.3% |
+| threshold + gate=30 | 0.80 | 30 | 54,027 | +146.2% |
+| threshold + gate=100 (plan literal) | 0.80 | 100 | 61,004 | +178.0% |
+
+Owner asked for the intermediate gate=5/10 points specifically to check for a workable middle
+ground before deciding — none existed. The gate value and total speaker count moved in
+**near-lockstep with no plateau**: diagnosis (cluster-size histogram at each variant) showed
+97–99% of final speakers have under 100 lifetime segments regardless of gate value — most real
+speakers in this corpus (guests, call-in listeners, occasional presenters) never accumulate 100
+segments across ALL their appearances combined, no matter how many recordings they're in, so
+requiring ≥100 combined-segments-per-merge is closer to a **near-binary on/off switch** than a
+tunable calibration knob for this corpus's speaker-volume distribution. The podcast
+`fully_untagged` acceptance metric used for A6 (p50/p90/max) stayed at ~4/7/23-26 across every
+variant — it measures Stage 1b within-recording fragmentation, which is structurally
+independent of Stage 2's cross-recording linking, so it had zero detection power for this
+regression and could not be used to arbitrate.
+
+**Owner decision (2026-07-29, after seeing the full sweep): keep the threshold change
+(0.80, +43.5%), fully revert the min-segment gate.** Per this repo's engineering conventions
+(no dead feature-flag code for a rejected mechanism), the gate was removed entirely — not
+just disabled by default: `MIN_SEGMENTS_FOR_MERGE` constant, `_enforce_min_segment_gate`,
+`group_sizes`/`min_segments_for_merge` params threaded through `_exact_cannot_link_cluster`/
+`stage2_global_link`/`run_speaker_cluster`, and the 9 associated tests all removed;
+`speaker_calibration.json` v3's `stage2_min_segments_for_merge` field and note removed.
+`pipeline/nodes/speaker.py` keeps a comment (next to `STAGE2_MAX_GROUPS_EXACT`) recording that
+the gate was tried and why it was reverted, so a future session doesn't re-attempt the same
+approach without re-reading this history.
+
+**Incidental fix found during the sweep**: `_centroid_cosines()` could return values fractionally
+over 1.0 (e.g. `1.0000001192092896`) for singleton clusters due to float32→float64 normalization
+rounding — surfaced by the gate producing far more singleton clusters in a unit test than
+before. Fixed with `np.clip(cosines, -1.0, 1.0)`; unrelated to the gate decision, kept.
+
+**Final corpus-wide state**: `speaker.cluster` re-run with `stage1_split_cosine=0.479`,
+`stage2_merge_cosine=0.80`, no gate: 1,241,586 segments → **31,494 speakers** (120,129 groups).
+`manifest.export`: 699,164 entries (unchanged count/hours/tier distribution — pure speaker_id
+re-clustering), 1,586.7h, manifest-eligible speakers 6,937 → **10,504**. `pipe catalog verify`
+17/17 PASS, `pipe run report.build` 10/10 criteria PASS, overall=READY.
+`tests/test_catalog.py`'s `BASELINE_SPEAKERS` updated 6458 → 10504 per that test's own
+docstring update convention. Full suite 652/652 (net: -9 gate tests +0, since they were removed
+along with the code).
+
+**Note on live-catalog experimentation hygiene this session**: 6 corpus-wide `speaker.cluster`
+re-runs were done back-to-back to sweep the gate values (each snapshotted to a scratch table
+`speakers_phase_c_gate{N}` for comparison, dropped after the sweep concluded — DuckDB is
+single-writer, so snapshotting must happen before the next run starts; one snapshot attempt
+(gate=30) lost its row-level detail to a lock conflict with the next run already in flight,
+though its aggregate numbers were already recorded above). A `--limit 200` smoke test after the
+gate revert briefly wrote 200 segments' worth of speaker_id from an isolated 200-segment
+sub-clustering (inconsistent with the full-corpus context) into the live `speakers` table;
+caught immediately and fixed by re-running the full corpus-wide recompute before any export.
+
+**Deferred**: Stage 2's option (b) — a `calibrate serve` cross-recording human QA round (200–300
+judgments) to get real ground truth instead of a conservative guess — remains on the table per
+plan §6.3, not started. AS-Norm (group-level EER 0.75% → 0.59%) also still deferred, third time.
+
+**Next**: Phase D (embedding model upgrade) is plan-conditional on Stage 2 EER still being a
+bottleneck after re-measurement — not triggered. T41 (over-merge tail) needs re-measurement
+against this new 31,494-speaker state before any action (its recorded speaker_ids are from
+before A6, doubly stale now). No further phase queued; awaiting owner direction.
