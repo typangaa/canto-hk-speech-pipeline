@@ -1,10 +1,14 @@
 from pathlib import Path
 
+import duckdb
 import numpy as np
+import pytest
 import soundfile as sf
 
 import pipeline.nodes.segment as segment
+from pipeline.catalog.catalog import init_schema
 from pipeline.nodes.segment import (
+    MARK_LEGACY_UNUSABLE_SQL,
     MAX_DUR,
     MIN_DUR,
     TARGET_SR,
@@ -14,7 +18,17 @@ from pipeline.nodes.segment import (
     _segments_out_dir,
     _vad_cut_one,
     compute_pregate_snr,
+    discover_diarize,
+    discover_vad_cut,
 )
+
+
+@pytest.fixture
+def scratch_conn(tmp_path):
+    conn = duckdb.connect(str(tmp_path / "scratch.duckdb"))
+    init_schema(conn)
+    yield conn
+    conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -195,6 +209,50 @@ def test_vad_cut_one_writes_expected_segment(tmp_path, monkeypatch):
     assert MIN_DUR <= row["duration_sec"] <= MAX_DUR
     assert Path(row["audio_path"]).exists()
     assert Path(row["audio_path"]).name == "20250101_prog_rawid1_seg00000.flac"
+    assert row["recording_key"] == "podcast/20250101_prog_rawid1"
+    assert row["start_sec"] == 0.0
+    assert row["end_sec"] == duration
+
+    turn_row = result["turn_rows"][0]
+    assert turn_row["id"] == row["id"]
+    assert turn_row["recording_key"] == "podcast/20250101_prog_rawid1"
+    assert turn_row["speaker_tag"] == "SPEAKER_00"
+    assert turn_row["start_sec"] == 0.0
+    assert turn_row["end_sec"] == duration
+    assert turn_row["provenance"] == "segment_vad_cut"
+
+
+def test_vad_cut_one_speaker_unknown_writes_no_turn_row(tmp_path, monkeypatch):
+    monkeypatch.setattr(segment, "SEGMENTS_ROOT", tmp_path)
+    monkeypatch.setattr(segment, "_SHARDING", {"enabled": False})
+
+    duration = 6.0
+    rng = np.random.default_rng(0)
+    wav48 = rng.normal(scale=0.2, size=int(TARGET_SR * duration)).astype(np.float32)
+    raw_dir = tmp_path / "_raw_src1b"
+    raw_dir.mkdir()
+    wav_path = raw_dir / "20250101_prog_rawid1b.wav"
+    sf.write(str(wav_path), wav48, TARGET_SR, subtype="PCM_16")
+
+    monkeypatch.setattr(
+        segment, "_get_vad_segments_in_window",
+        lambda wav16, window_start, window_end, chunk_sec=60.0: [(window_start, window_end)],
+    )
+
+    result = _vad_cut_one(
+        raw_id="rawid1b",
+        wav_path=str(wav_path),
+        source="podcast",
+        source_url="",
+        program="",
+        domain="",
+        style="",
+        turns=[(0, 0.0, duration, "SPEAKER_UNKNOWN")],
+    )
+
+    assert result["error"] is None
+    assert result["n_segments"] == 1  # clip is still cut ...
+    assert result["turn_rows"] == []  # ... but no fabricated speaker_tag is recorded
 
 
 def test_vad_cut_one_skips_windows_outside_duration_bounds(tmp_path, monkeypatch):
@@ -230,6 +288,7 @@ def test_vad_cut_one_skips_windows_outside_duration_bounds(tmp_path, monkeypatch
     assert result["error"] is None
     assert result["n_segments"] == 0
     assert result["segment_rows"] == []
+    assert result["turn_rows"] == []
 
 
 def test_vad_cut_one_unreadable_audio_reports_error(tmp_path, monkeypatch):
@@ -249,4 +308,111 @@ def test_vad_cut_one_unreadable_audio_reports_error(tmp_path, monkeypatch):
 
     assert result["n_segments"] == 0
     assert result["segment_rows"] == []
+    assert result["turn_rows"] == []
     assert result["error"] is not None
+
+
+# ---------------------------------------------------------------------------
+# Speaker ID v2 Phase A3 (docs/SPEAKER_ID_V2_PLAN.md §4 A3/§11.1-11.4):
+# MARK_LEGACY_UNUSABLE_SQL, DIARIZE_DISCOVER_SQL's known_unusable re-queue
+# branch, and VAD_CUT_DISCOVER_SQL's defence-in-depth re-cut guard.
+# ---------------------------------------------------------------------------
+
+def _insert_raw_file(conn, raw_id, source="youtube", wav_path=None):
+    conn.execute(
+        "INSERT INTO raw_files (raw_id, wav_path, source) VALUES (?, ?, ?)",
+        [raw_id, wav_path or f"/raw/{source}/{raw_id}.flac", source],
+    )
+
+
+def _insert_raw_segments(conn, raw_id, provenance, n_segments=10):
+    conn.execute(
+        "INSERT INTO raw_segments (raw_id, n_segments, provenance) VALUES (?, ?, ?)",
+        [raw_id, n_segments, provenance],
+    )
+
+
+def _insert_segment_row(conn, seg_id, raw_id, recording_key, source="youtube"):
+    conn.execute(
+        "INSERT INTO segments (id, audio_path, source, raw_id, recording_key) VALUES (?, ?, ?, ?, ?)",
+        [seg_id, f"/segs/{seg_id}.flac", source, raw_id, recording_key],
+    )
+
+
+def _insert_scan_marker(conn, recording_key, provenance, sidecar_found=True):
+    conn.execute(
+        "INSERT INTO recording_turns_scan (recording_key, sidecar_found, provenance) VALUES (?, ?, ?)",
+        [recording_key, sidecar_found, provenance],
+    )
+
+
+def test_mark_legacy_unusable_flips_only_no_real_tags_rows(scratch_conn):
+    conn = scratch_conn
+    _insert_raw_file(conn, "r1")
+    _insert_raw_file(conn, "r2")
+    _insert_raw_segments(conn, "r1", "legacy_reused")
+    _insert_raw_segments(conn, "r2", "legacy_reused")
+    _insert_segment_row(conn, "s1", "r1", "youtube/r1")
+    _insert_segment_row(conn, "s2", "r2", "youtube/r2")
+    _insert_scan_marker(conn, "youtube/r1", "no_real_tags")
+    _insert_scan_marker(conn, "youtube/r2", "legacy_sidecar")  # has real tags
+
+    conn.execute(MARK_LEGACY_UNUSABLE_SQL)
+
+    rows = dict(conn.execute("SELECT raw_id, provenance FROM raw_segments ORDER BY 1").fetchall())
+    assert rows == {"r1": "legacy_unusable", "r2": "legacy_reused"}
+
+
+def test_mark_legacy_unusable_is_idempotent(scratch_conn):
+    conn = scratch_conn
+    _insert_raw_file(conn, "r1")
+    _insert_raw_segments(conn, "r1", "legacy_reused")
+    _insert_segment_row(conn, "s1", "r1", "youtube/r1")
+    _insert_scan_marker(conn, "youtube/r1", "no_real_tags")
+
+    conn.execute(MARK_LEGACY_UNUSABLE_SQL)
+    conn.execute(MARK_LEGACY_UNUSABLE_SQL)  # second run must be a no-op, not an error
+
+    row = conn.execute("SELECT provenance FROM raw_segments WHERE raw_id = 'r1'").fetchone()
+    assert row == ("legacy_unusable",)
+
+
+def test_discover_diarize_requeues_legacy_unusable_rows(scratch_conn):
+    conn = scratch_conn
+    _insert_raw_file(conn, "fresh1")  # never seen — genuinely new
+    _insert_raw_file(conn, "bad1")    # already marked legacy_unusable
+    _insert_raw_file(conn, "done1")   # already has diarization_turns — must not resurface
+    _insert_raw_segments(conn, "bad1", "legacy_unusable")
+    conn.execute(
+        "INSERT INTO diarization_turns (raw_id, turn_idx, start_sec, end_sec, speaker_tag) "
+        "VALUES ('done1', 0, 0.0, 5.0, 'SPEAKER_00')"
+    )
+    _insert_raw_segments(conn, "done1", "legacy_unusable")
+
+    rows = discover_diarize(conn)
+    by_id = {r[0]: r[3] for r in rows}  # raw_id -> known_unusable
+
+    assert by_id == {"fresh1": False, "bad1": True}
+    assert "done1" not in by_id  # has diarization_turns -> excluded regardless of provenance
+
+
+def test_vad_cut_discover_excludes_raw_id_with_existing_segments(scratch_conn):
+    """The defence-in-depth guard: even if raw_segments state is somehow
+    vacated/altered for a raw_id that already has cut segments, vad_cut must
+    never re-discover it (docs/SPEAKER_ID_V2_PLAN.md §11.1)."""
+    conn = scratch_conn
+    _insert_raw_file(conn, "r1")
+    _insert_raw_file(conn, "r2")
+    conn.execute(
+        "INSERT INTO diarization_turns (raw_id, turn_idx, start_sec, end_sec, speaker_tag) "
+        "VALUES ('r1', 0, 0.0, 5.0, 'SPEAKER_00'), ('r2', 0, 0.0, 5.0, 'SPEAKER_00')"
+    )
+    # r1: has diarization_turns + existing segments, but NO raw_segments row
+    # (the exact hazardous state a buggy re-queue implementation could produce).
+    _insert_segment_row(conn, "s1", "r1", "youtube/r1")
+    # r2: has diarization_turns, no segments, no raw_segments row — genuine new work.
+
+    raw_ids = discover_vad_cut(conn)
+
+    assert "r1" not in raw_ids  # must never be re-cut
+    assert "r2" in raw_ids

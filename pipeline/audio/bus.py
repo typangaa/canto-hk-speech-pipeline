@@ -79,6 +79,20 @@ def decode(
     return _resample(y, sr, target_sr)
 
 
+def read_native(path: str) -> tuple[Optional[np.ndarray], int]:
+    """Read *path* and return ``(array, native_sr)`` with **no resampling**.
+
+    Same ffmpeg-fallback read as :func:`decode`/:func:`decode_multi` (see
+    ``_read``), exposed for callers that need their own resample chain
+    instead of this module's soxr-based one -- e.g. ``segment.py``'s
+    ``DiarizeWorker``, which resamples with ``torchaudio.transforms.Resample``
+    to stay bit-identical with ``scripts/03_segment.py``'s ``audio_to_16k()``.
+
+    Returns ``(None, 0)`` if the file cannot be read by either backend.
+    """
+    return _read(path)
+
+
 def decode_multi(
     path: str,
     target_srs: list[int],

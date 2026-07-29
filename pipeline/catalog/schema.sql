@@ -547,6 +547,21 @@ ALTER TABLE speakers ADD COLUMN IF NOT EXISTS centroid_cosine DOUBLE;
 ALTER TABLE segments ADD COLUMN IF NOT EXISTS recording_key TEXT;
 CREATE INDEX IF NOT EXISTS idx_segments_recording_key ON segments (recording_key);
 
+-- Speaker ID v2 Phase A2 (2026-07-27, docs/SPEAKER_ID_V2_PLAN.md §4 A2/§11):
+-- absolute seconds from the start of the raw file for the VAD window this
+-- segment was cut from -- same time base as diarization_turns.start_sec/
+-- end_sec, which is what makes A1/A5's turn<->segment time-alignment
+-- possible without re-reading audio. NULL for every segment cut before this
+-- column existed (the historical majority); populated going forward by
+-- segment.vad_cut, and backfilled for existing rows by the A1 replay tool
+-- and the A5 sidecar-overlap backfill tool where each can recover exact
+-- values. duration_sec can differ from (end_sec - start_sec) by up to one
+-- sample -- the clip itself is cut from the 48kHz master by sample index
+-- (segment.py's wav48[int(v_start*48000):int(v_end*48000)]), not reconstructed
+-- from these two columns.
+ALTER TABLE segments ADD COLUMN IF NOT EXISTS start_sec DOUBLE;
+ALTER TABLE segments ADD COLUMN IF NOT EXISTS end_sec DOUBLE;
+
 -- T39 Phase 1 (speaker.turns node, pipeline/nodes/speaker.py): imports real
 -- per-segment speaker turns from legacy `{segments_root}/{source}/{stem}_segments.jsonl`
 -- sidecars -- free ground truth for Phase 2's Stage 1a (group-by-tag instead

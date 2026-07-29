@@ -1487,16 +1487,29 @@ RECORDING_KEY_BACKFILL_SQL = r"""
 """
 
 # Step 2: backfill segments.raw_id for every row where NULL, via the
-# recording_key's last '_'-delimited token (the raw file's video/episode id)
-# equi-joined to raw_files.raw_id. Convenience only (~92% resolvable) --
-# nothing in the T39 plan depends on raw_id; recording_key is authoritative.
+# recording_key's trailing "_{raw_id}" suffix matched via ends_with, scoped to
+# the same source (Speaker ID v2 Phase A, 2026-07-27: the original
+# regexp_extract(recording_key, '[^_]+$') only grabbed the token after the
+# LAST underscore, silently truncating any YouTube video id that itself
+# contains an underscore -- measured 640/4,436 youtube raw_ids, 14.4% --
+# leaving 704 recordings' segments.raw_id permanently NULL no matter how many
+# times this ran. ends_with is unambiguous here: a same-source live-catalog
+# check found zero segments with more than one matching raw_files.raw_id).
+# raw_id is no longer convenience-only -- Speaker ID v2 Phase A3's diarize
+# discovery predicate depends on it to reach a raw_files.wav_path.
 RAW_ID_BACKFILL_SQL = r"""
     UPDATE segments
-    SET raw_id = rf.raw_id
-    FROM raw_files rf
-    WHERE segments.raw_id IS NULL
-      AND segments.recording_key IS NOT NULL
-      AND rf.raw_id = regexp_extract(segments.recording_key, '[^_]+$')
+    SET raw_id = sub.raw_id
+    FROM (
+        SELECT s.id AS seg_id, rf.raw_id,
+               ROW_NUMBER() OVER (PARTITION BY s.id ORDER BY length(rf.raw_id) DESC) AS rn
+        FROM segments s
+        JOIN raw_files rf
+          ON s.source = rf.source
+         AND ends_with(s.recording_key, '_' || rf.raw_id)
+        WHERE s.raw_id IS NULL AND s.recording_key IS NOT NULL
+    ) sub
+    WHERE segments.id = sub.seg_id AND sub.rn = 1
 """
 
 TURNS_DISCOVER_SQL = """

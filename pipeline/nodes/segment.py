@@ -6,7 +6,9 @@ Three DAG nodes for the Cantonese speech-corpus pipeline:
   segment.diarize  — ensures every ``raw_files`` row that needs segmentation
                      either (a) reuses an existing legacy sidecar
                      ``{segments_root}/{source}/{stem}_segments.jsonl``, or (b)
-                     runs pyannote/speaker-diarization-3.1 and writes the
+                     runs pyannote/speaker-diarization-community-1 (switched
+                     from speaker-diarization-3.1 2026-07-27, see
+                     docs/SPEAKER_ID_V2_PLAN.md §11.11) and writes the
                      resulting speaker turns into ``diarization_turns``.
 
   segment.vad_cut  — for every raw_id that has ``diarization_turns`` rows but
@@ -332,8 +334,39 @@ def _get_vad_segments_in_window(
 # segment.diarize
 # ===========================================================================
 
+# Speaker ID v2 Phase A3 (2026-07-27, docs/SPEAKER_ID_V2_PLAN.md §4 A3/§11.1-11.4):
+# one-time-per-row, idempotent correction for recordings whose legacy
+# `_segments.jsonl` sidecar exists (so segment.diarize Phase 2 marked them
+# 'legacy_reused' -- diarization "done") but which never actually diarized
+# anything: every tag in the sidecar is SPEAKER_UNKNOWN. `_check_legacy_sidecar`
+# only counts sidecar LINES, not usable tags, so it cannot tell these apart from
+# a real hit -- recording_turns_scan.provenance='no_real_tags' (speaker.turns
+# node, T39 Phase 1) is the existing marker that already makes this
+# distinction for free, no new I/O. WHERE re-selects only rows this hasn't
+# already flipped, so re-running after the flip is a no-op (same idempotent-
+# UPDATE idiom as RECORDING_KEY_BACKFILL_SQL/RAW_ID_BACKFILL_SQL).
+MARK_LEGACY_UNUSABLE_SQL = """
+    UPDATE raw_segments
+    SET provenance = 'legacy_unusable'
+    FROM segments s, recording_turns_scan rts
+    WHERE raw_segments.raw_id = s.raw_id
+      AND s.recording_key = rts.recording_key
+      AND raw_segments.provenance = 'legacy_reused'
+      AND rts.provenance = 'no_real_tags'
+"""
+
+# known_unusable=FALSE branch: genuinely new raw_files (original discovery,
+# unchanged). known_unusable=TRUE branch: rows MARK_LEGACY_UNUSABLE_SQL just
+# flipped -- re-queued for real GPU diarization. Kept as a UNION ALL (not a
+# single OR) specifically so run_segment_diarize can route the two branches
+# differently in Phase 2: the known_unusable branch already has a ground-truth
+# answer (its sidecar is known unusable) and must SKIP the sidecar reuse
+# check entirely, straight to Phase 3 GPU diarization -- otherwise Phase 2
+# would immediately re-upsert provenance='legacy_reused' via the same sidecar
+# hit that got it marked unusable in the first place, silently undoing A3
+# every time this discovery query runs (docs/SPEAKER_ID_V2_PLAN.md §11.1/11.2).
 DIARIZE_DISCOVER_SQL = """
-    SELECT rf.raw_id, rf.wav_path, rf.source
+    SELECT rf.raw_id, rf.wav_path, rf.source, FALSE AS known_unusable
     FROM raw_files rf
     LEFT JOIN raw_segments rs ON rf.raw_id = rs.raw_id
     LEFT JOIN diarization_turns dt ON rf.raw_id = dt.raw_id
@@ -341,13 +374,28 @@ DIARIZE_DISCOVER_SQL = """
     WHERE rs.raw_id IS NULL
       AND dt.raw_id IS NULL
       AND COALESCE(ls.human_decision, ls.decision, 'pass') != 'reject'
-    ORDER BY rf.raw_id
+
+    UNION ALL
+
+    SELECT rf.raw_id, rf.wav_path, rf.source, TRUE AS known_unusable
+    FROM raw_files rf
+    JOIN raw_segments rs ON rf.raw_id = rs.raw_id
+    LEFT JOIN diarization_turns dt ON rf.raw_id = dt.raw_id
+    LEFT JOIN lang_screen ls ON rf.raw_id = ls.raw_id
+    WHERE rs.provenance = 'legacy_unusable'
+      AND dt.raw_id IS NULL
+      AND COALESCE(ls.human_decision, ls.decision, 'pass') != 'reject'
+
+    ORDER BY 1
 """
 
 
 def discover_diarize(conn) -> list[tuple]:
-    """Return (raw_id, wav_path, source) for raw_files not yet in raw_segments
-    AND not yet in diarization_turns.
+    """Return (raw_id, wav_path, source, known_unusable) for raw_files that need
+    real diarization: either genuinely new (not in raw_segments AND not in
+    diarization_turns), or previously marked 'legacy_unusable' by
+    MARK_LEGACY_UNUSABLE_SQL (has a raw_segments row, but its sidecar is known
+    to carry zero usable speaker tags).
 
     Also excludes any raw_id whose EFFECTIVE pipeline.nodes.lang_screen decision
     (COALESCE(human_decision, decision, 'pass')) is 'reject' — a raw file with no
@@ -412,6 +460,7 @@ async def run_segment_diarize(
     from pipeline.orchestrator.worker import spawn_worker
 
     conn = conn or connect()
+    conn.execute(MARK_LEGACY_UNUSABLE_SQL)  # idempotent, see docs/SPEAKER_ID_V2_PLAN.md §11.2
     rows = discover_diarize(conn)
     if limit:
         rows = rows[:limit]
@@ -422,20 +471,35 @@ async def run_segment_diarize(
     run_id = new_run_id("segment.diarize")
     t0 = time.time()
 
+    # known_unusable rows already have a ground-truth answer (their sidecar
+    # was already confirmed to carry zero usable tags by MARK_LEGACY_UNUSABLE_SQL
+    # — see recording_turns_scan.provenance='no_real_tags') — they skip the
+    # Phase 2 reuse pass entirely and go straight to Phase 3 GPU diarization.
+    # Re-running _check_legacy_sidecar on them would just re-hit the same
+    # sidecar and re-upsert provenance='legacy_reused', silently undoing A3
+    # every time this node runs (docs/SPEAKER_ID_V2_PLAN.md §11.1/11.2).
+    fresh_rows = [(raw_id, wav_path, source) for raw_id, wav_path, source, known_unusable in rows if not known_unusable]
+    requeued_rows = [(raw_id, wav_path, source) for raw_id, wav_path, source, known_unusable in rows if known_unusable]
+    if requeued_rows:
+        log.info(
+            f"segment.diarize: {len(requeued_rows)} raw_files re-queued from "
+            f"legacy_unusable (skipping sidecar reuse check, straight to GPU)"
+        )
+
     # -----------------------------------------------------------------------
-    # Phase 2 — cheap reuse pass (thread pool, I/O-bound)
+    # Phase 2 — cheap reuse pass (thread pool, I/O-bound), fresh_rows only
     # -----------------------------------------------------------------------
     n_io = io_workers or min(32, (os.cpu_count() or 4) * 4)
     log.info(
-        f"segment.diarize: checking {len(rows)} legacy _segments.jsonl sidecars "
+        f"segment.diarize: checking {len(fresh_rows)} legacy _segments.jsonl sidecars "
         f"with {n_io} I/O threads ..."
     )
 
     reuse_rows: list[dict] = []
-    missing: list[tuple] = []  # (raw_id, wav_path, source) with no sidecar
+    missing: list[tuple] = list(requeued_rows)  # (raw_id, wav_path, source) with no usable sidecar
 
     with ThreadPoolExecutor(max_workers=n_io) as pool:
-        for batch in _batches(rows, batch_size * 100):
+        for batch in _batches(fresh_rows, batch_size * 100):
             results = list(pool.map(_check_legacy_sidecar, batch))
             hits = [(raw_id, wav_path, source, n) for raw_id, wav_path, source, n in results if n > 0]
             misses = [
@@ -461,7 +525,7 @@ async def run_segment_diarize(
                 )
                 reuse_rows.extend(upsert_batch)
             log.info(
-                f"segment.diarize reuse pass: {len(reuse_rows)}/{len(rows)} reused, "
+                f"segment.diarize reuse pass: {len(reuse_rows)}/{len(fresh_rows)} reused, "
                 f"{len(missing)} still missing"
             )
 
@@ -530,14 +594,30 @@ async def run_segment_diarize(
                 ]
 
                 async with res_pool.acquire():
-                    await handle.send_task(f"{pool_name}-{gpu_computed}", items)
                     try:
+                        await handle.send_task(f"{pool_name}-{gpu_computed}", items)
                         result = await handle.read_message(timeout=900.0)
                     except Exception as e:
-                        log.error(f"{pool_name}: batch read failed: {e}")
+                        # 2026-07-27: send_task() used to be outside this try/except,
+                        # so a dead worker (e.g. crashed on a malformed stdin line --
+                        # observed once in production, cause not fully root-caused)
+                        # surfaced as an UNCAUGHT ConnectionResetError on the *next*
+                        # send_task() call to the same dead handle, propagating through
+                        # asyncio.gather() and killing the whole run (both GPUs, not
+                        # just the dead one). Now: any IPC failure marks this batch's
+                        # items errored (self-heals -- nothing was written for them,
+                        # so discover_diarize() re-offers them next run) and this
+                        # worker_loop returns immediately instead of retrying against
+                        # a handle that's already proven dead. The shared `queue`
+                        # means any surviving pool(s) simply drain the rest.
+                        log.error(
+                            f"{pool_name}: worker unresponsive/dead ({e}) -- "
+                            f"abandoning this pool, {len(batch)} item(s) in this batch "
+                            f"left unprocessed for the next run"
+                        )
                         errors += len(batch)
                         queue.task_done()
-                        continue
+                        return
 
                 if result["type"] == "error":
                     log.error(f"{pool_name}: worker error: {result['error']}")
@@ -606,9 +686,16 @@ async def run_segment_diarize(
                         f"pools={registry.snapshot()}"
                     )
 
-        await asyncio.gather(*(
+        # return_exceptions=True: defence-in-depth on top of the try/except inside
+        # worker_loop() -- an unforeseen exception in one pool's loop must not take
+        # down sibling pools (asyncio.gather without this re-raises immediately,
+        # which cancels the other pending worker_loop tasks too).
+        gather_results = await asyncio.gather(*(
             worker_loop(pool_name, handles[pool_name]) for pool_name in pool_names
-        ))
+        ), return_exceptions=True)
+        for pool_name, res in zip(pool_names, gather_results):
+            if isinstance(res, Exception):
+                log.error(f"{pool_name}: worker_loop crashed unexpectedly: {res}")
 
         sampler.stop()
         await asyncio.gather(sampler_task, return_exceptions=True)
@@ -635,7 +722,21 @@ async def run_segment_diarize(
 # ---------------------------------------------------------------------------
 
 class DiarizeWorker(GPUWorkerBase):
-    """Pyannote speaker-diarization-3.1 worker.
+    """Pyannote speaker-diarization-community-1 worker.
+
+    2026-07-27: switched from speaker-diarization-3.1 (AgglomerativeClustering)
+    to speaker-diarization-community-1 (VBxClustering + PLDA) — measured on real
+    HK-source audio (youtube/rthk), community-1's DER improvement is concentrated
+    exactly in the Chinese-domain benchmarks (AliMeeting 24.5->20.3, RAMC
+    22.2->20.8, AISHELL-4 12.2->11.7 per the model card), directly relevant to
+    this corpus's embedding domain-mismatch problem (Phase D). Initial timing
+    (RTF 0.0073 -> 0.0148, ~2x) turned out to be a cold-start artifact: the
+    all-silence warmup clip used in that benchmark early-exits pyannote's
+    zero-speaker-detected path and never runs the embedding model, so the first
+    *real* file paid a one-time CUDA-kernel/cuDNN-autotune compile cost. With a
+    real-speech warmup, steady-state RTF is 0.0076-0.0080 -- statistically the
+    same as 3.1. That one-time cost happens once per GPU worker subprocess
+    (twice total for a 2-GPU run), not per file -- negligible at backlog scale.
 
     Loaded once per subprocess invocation.  ``forward_batch`` decodes each raw
     WAV to 16 kHz with ``torchaudio.transforms.Resample`` (intentionally NOT
@@ -651,7 +752,7 @@ class DiarizeWorker(GPUWorkerBase):
     """
 
     def load_model(self):
-        """Load pyannote speaker-diarization-3.1, or return None for VAD-only mode.
+        """Load pyannote speaker-diarization-community-1, or return None for VAD-only mode.
 
         2026-07-05 fix: don't require HUGGING_FACE_HUB_TOKEN explicitly — the
         prior version short-circuited to VAD-only whenever that one env var
@@ -665,20 +766,35 @@ class DiarizeWorker(GPUWorkerBase):
         """
         token = os.environ.get("HUGGING_FACE_HUB_TOKEN") or None
 
+        # Cached once per subprocess and moved to self.device *before* the
+        # pipeline-load attempt below, so it exists even on the VAD-only
+        # fallback path (gated-model 401/403 -> early `return None`).
+        # Measured 2026-07-27: constructing torchaudio.transforms.Resample is
+        # ~0.2ms (FIR taps only, negligible) but *applying* it to a ~25min
+        # clip on CPU costs ~0.5-0.8s, while the same apply on self.device
+        # (incl. host->device transfer) costs ~0.02-0.09s and is bit-exact
+        # with the CPU path (verified: identical pyannote turn output on a
+        # real 20min file). Moving the resample off CPU removes that cost
+        # from the serial per-file critical path entirely.
+        import torchaudio
+        self._resampler16 = torchaudio.transforms.Resample(TARGET_SR, VAD_SR).to(
+            torch.device(self.device)
+        )
+
         from pyannote.audio import Pipeline as PyannotePipeline
-        log.info(f"DiarizeWorker: loading pyannote speaker-diarization-3.1 on {self.device} ...")
+        log.info(f"DiarizeWorker: loading pyannote speaker-diarization-community-1 on {self.device} ...")
         try:
             pipeline = PyannotePipeline.from_pretrained(
-                "pyannote/speaker-diarization-3.1",
+                "pyannote/speaker-diarization-community-1",
                 token=token,  # None -> huggingface_hub falls back to its own cached login
             )
         except Exception as exc:
             msg = str(exc)
             if "403" in msg or "401" in msg or "gated" in msg.lower():
                 log.error(
-                    "pyannote/speaker-diarization-3.1 requires accepting model terms "
+                    "pyannote/speaker-diarization-community-1 requires accepting model terms "
                     "and a valid HF login (cached or HUGGING_FACE_HUB_TOKEN).\n"
-                    "  1. Visit: https://huggingface.co/pyannote/speaker-diarization-3.1\n"
+                    "  1. Visit: https://huggingface.co/pyannote/speaker-diarization-community-1\n"
                     "  2. Accept user conditions with your HuggingFace account.\n"
                     "  3. Run `huggingface-cli login` (or set HUGGING_FACE_HUB_TOKEN) and re-run.\n"
                     "Falling back to VAD-only mode (no diarization — multi-speaker risk)."
@@ -697,80 +813,120 @@ class DiarizeWorker(GPUWorkerBase):
         or {raw_id, _failed: True} on error / zero turns.
 
         Resamples from 48 kHz to 16 kHz using torchaudio.transforms.Resample
-        (not soxr) to match scripts/03_segment.py's ``audio_to_16k()``.
+        (not soxr) to match scripts/03_segment.py's ``audio_to_16k()`` — runs
+        on self.device via the cached self._resampler16 (see load_model()),
+        bit-exact with the CPU path.
+
+        Disk read + mono-mixdown for item i+1 runs on a background thread
+        while item i's GPU resample + pyannote forward pass is in flight
+        (measured 2026-07-27: disk read is ~0.7-1.2s vs. ~9-13s GPU model
+        time per ~20-30min file — an otherwise-serial ~10-15% of wall time
+        that overlaps for free).
+
+        Reads via ``pipeline.audio.bus.read_native`` (plain ``sf.read`` with
+        an automatic ffmpeg-pipe fallback) rather than calling ``soundfile``
+        directly — 2026-07-27: caught live, mid-A4-run, that raw ``sf.read``
+        cannot open the native m4a/mp4/webm containers ``ingest.download``
+        writes for most rthk (and some podcast) sources (libsndfile has no
+        AAC decoder); 659/845 items failed with "Format not recognised" in
+        the first ~10min of the full backlog run before this fix, 653 of
+        them rthk. ``_vad_cut_one`` already solved this via ``bus.decode()``;
+        ``read_native`` reuses the same ffmpeg fallback but skips ``bus``'s
+        own soxr resample so the torchaudio resample chain below (kept for
+        bit-exact parity with ``audio_to_16k()``) is unchanged.
         """
-        import soundfile as sf
         import torchaudio
+        from concurrent.futures import ThreadPoolExecutor
+
+        from pipeline.audio.bus import read_native
+
+        def _load48(item: dict):
+            wav_path = item["wav_path"]
+            wav48, sr = read_native(str(wav_path))
+            if wav48 is None:
+                raise RuntimeError(
+                    f"unreadable audio (soundfile + ffmpeg fallback both failed): {wav_path}"
+                )
+            if wav48.ndim > 1:
+                wav48 = wav48.mean(axis=1)
+            if sr != TARGET_SR:
+                log.warning(
+                    f"DiarizeWorker: expected {TARGET_SR} Hz, got {sr} Hz: {wav_path}; "
+                    f"resampling with torchaudio"
+                )
+                t = torch.from_numpy(wav48).float().unsqueeze(0)
+                rs = torchaudio.transforms.Resample(sr, TARGET_SR)
+                wav48 = rs(t).squeeze(0).numpy()
+            return wav48
 
         results = []
-        for item in items:
-            raw_id = item["raw_id"]
-            wav_path = item["wav_path"]
+        io_pool = ThreadPoolExecutor(max_workers=1)
+        pending = {0: io_pool.submit(_load48, items[0])} if items else {}
+        try:
+            for i, item in enumerate(items):
+                raw_id = item["raw_id"]
+                wav_path = item["wav_path"]
 
-            try:
-                # Read 48 kHz master
-                wav48, sr = sf.read(str(wav_path), dtype="float32", always_2d=False)
-                if wav48.ndim > 1:
-                    wav48 = wav48.mean(axis=1)
-                if sr != TARGET_SR:
-                    log.warning(
-                        f"DiarizeWorker: expected {TARGET_SR} Hz, got {sr} Hz: {wav_path}; "
-                        f"resampling with torchaudio"
-                    )
-                    t = torch.from_numpy(wav48).float().unsqueeze(0)
-                    rs = torchaudio.transforms.Resample(sr, TARGET_SR)
-                    wav48 = rs(t).squeeze(0).numpy()
+                try:
+                    fut = pending.pop(i)
+                    # Kick off the next file's disk read before blocking on
+                    # this one's result, so it overlaps with this item's GPU
+                    # work below.
+                    if (i + 1) < len(items) and (i + 1) not in pending:
+                        pending[i + 1] = io_pool.submit(_load48, items[i + 1])
+                    wav48 = fut.result()
 
-                full_duration = len(wav48) / TARGET_SR
+                    full_duration = len(wav48) / TARGET_SR
 
-                # Transient 16 kHz copy for pyannote / VAD-only mode
-                t16 = torch.from_numpy(wav48).float().unsqueeze(0)
-                resampler16 = torchaudio.transforms.Resample(TARGET_SR, VAD_SR)
-                wav16 = resampler16(t16).squeeze(0)
+                    # Transient 16 kHz copy for pyannote / VAD-only mode
+                    t48 = torch.from_numpy(wav48).to(torch.device(self.device))
+                    wav16 = self._resampler16(t48.unsqueeze(0)).squeeze(0)
 
-                if self.model is None:
-                    # VAD-only mode: emit one turn spanning the full file
-                    turns = [(0.0, full_duration, "SPEAKER_UNKNOWN")]
-                else:
-                    wav16_tensor = wav16.unsqueeze(0)  # (1, T) for pyannote
-                    output = self.model(
-                        {"waveform": wav16_tensor, "sample_rate": VAD_SR}
-                    )
-                    if hasattr(output, "exclusive_speaker_diarization"):
-                        annotation = output.exclusive_speaker_diarization
+                    if self.model is None:
+                        # VAD-only mode: emit one turn spanning the full file
+                        turns = [(0.0, full_duration, "SPEAKER_UNKNOWN")]
                     else:
-                        annotation = output
-                    turns = [
-                        (seg.start, seg.end, speaker)
-                        for seg, _, speaker in annotation.itertracks(yield_label=True)
-                    ]
+                        wav16_tensor = wav16.unsqueeze(0)  # (1, T) for pyannote
+                        output = self.model(
+                            {"waveform": wav16_tensor, "sample_rate": VAD_SR}
+                        )
+                        if hasattr(output, "exclusive_speaker_diarization"):
+                            annotation = output.exclusive_speaker_diarization
+                        else:
+                            annotation = output
+                        turns = [
+                            (seg.start, seg.end, speaker)
+                            for seg, _, speaker in annotation.itertracks(yield_label=True)
+                        ]
 
-                if not turns:
-                    log.warning(
-                        f"DiarizeWorker: zero turns from pyannote for {raw_id} "
-                        f"({wav_path}); treating as diarize_failed"
+                    if not turns:
+                        log.warning(
+                            f"DiarizeWorker: zero turns from pyannote for {raw_id} "
+                            f"({wav_path}); treating as diarize_failed"
+                        )
+                        results.append({"raw_id": raw_id, "_failed": True})
+                        continue
+
+                    log.info(
+                        f"DiarizeWorker: {raw_id} — {len(turns)} turns, "
+                        f"{len(set(s for _, _, s in turns))} speakers"
                     )
+                    turn_list = [
+                        {
+                            "turn_idx": idx,
+                            "start_sec": round(start, 3),
+                            "end_sec": round(end, 3),
+                            "speaker_tag": speaker,
+                        }
+                        for idx, (start, end, speaker) in enumerate(turns)
+                    ]
+                    results.append({"raw_id": raw_id, "turns": turn_list})
+
+                except Exception as e:
+                    log.error(f"DiarizeWorker: failed {raw_id} ({wav_path}): {e}")
                     results.append({"raw_id": raw_id, "_failed": True})
-                    continue
-
-                log.info(
-                    f"DiarizeWorker: {raw_id} — {len(turns)} turns, "
-                    f"{len(set(s for _, _, s in turns))} speakers"
-                )
-                turn_list = [
-                    {
-                        "turn_idx": idx,
-                        "start_sec": round(start, 3),
-                        "end_sec": round(end, 3),
-                        "speaker_tag": speaker,
-                    }
-                    for idx, (start, end, speaker) in enumerate(turns)
-                ]
-                results.append({"raw_id": raw_id, "turns": turn_list})
-
-            except Exception as e:
-                log.error(f"DiarizeWorker: failed {raw_id} ({wav_path}): {e}")
-                results.append({"raw_id": raw_id, "_failed": True})
+        finally:
+            io_pool.shutdown(wait=False, cancel_futures=True)
 
         return results
 
@@ -793,13 +949,35 @@ def _worker_main_diarize() -> None:
         format="%(asctime)s %(levelname)s %(message)s",
     )
 
+    # 2026-07-27: pyannote's VBx clustering (community-1's clustering method,
+    # pipeline/audio/utils/vbx.py:135) does `print("WARNING: Value of auxiliary
+    # function has decreased!")` -- a bare print(), not logging -- whenever the
+    # VB optimization's ELBO decreases right before converging, which is a
+    # routine numerical occurrence, not a rare edge case (hit twice in ~2h of
+    # production A4 running). That print() lands straight on this process's
+    # stdout, i.e. the JSONL protocol channel, and desyncs it -- the supervisor
+    # then tries to json.loads() plain English and dies. AgglomerativeClustering
+    # (3.1's clustering method) never exercises this code path, which is why
+    # this was never hit before switching to community-1 (see
+    # docs/SPEAKER_ID_V2_PLAN.md §11.13).
+    #
+    # Fix: capture the real stdout for emit() to write to directly, then
+    # permanently redirect sys.stdout -> sys.stderr for the rest of this
+    # process's life. Any stray print() from pyannote or any other dependency
+    # (present or future -- label_music.py hit an unrelated instance of the
+    # exact same class of bug with panns_inference) lands safely in stderr
+    # (visible in logs) instead of corrupting the one stream that must stay
+    # pure JSONL.
+    real_stdout = sys.stdout
+    sys.stdout = sys.stderr
+
     # fp16=False: pyannote models keep parts in float32; forcing fp16 would
     # corrupt diarization output (same reasoning as EmbedWorker in speaker.py).
     worker = DiarizeWorker(args.device, mem_fraction=args.mem_fraction, fp16=False)
 
     def emit(msg: dict) -> None:
-        sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
-        sys.stdout.flush()
+        real_stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
+        real_stdout.flush()
 
     emit({
         "type": "ready",
@@ -843,17 +1021,32 @@ def _worker_main_diarize() -> None:
 # segment.vad_cut  (in-supervisor, ThreadPoolExecutor, CPU+I/O)
 # ===========================================================================
 
+# The `rs.raw_id IS NULL` clause is the ONLY thing stopping this node from
+# re-cutting (duplicate ids, overwritten FLAC files) a raw_id that already has
+# segments -- _vad_cut_one()'s sf.write() is unconditional, it never stats the
+# target path first. That single check is exactly the predicate Speaker ID v2
+# Phase A3 (docs/SPEAKER_ID_V2_PLAN.md §11.1) needs to weaken to re-queue
+# already-cut recordings for diarization. The second line below is
+# defence-in-depth, independent of raw_segments state entirely: it makes
+# re-cutting an already-segmented raw_id structurally impossible regardless of
+# what any future discovery predicate does to raw_segments (an UPDATE, a
+# DELETE, anything) -- it looks at whether segments actually exist, which is
+# the one fact that must never be allowed to lie.
 VAD_CUT_DISCOVER_SQL = """
     SELECT DISTINCT dt.raw_id
     FROM diarization_turns dt
     LEFT JOIN raw_segments rs ON dt.raw_id = rs.raw_id
     WHERE rs.raw_id IS NULL
+      AND NOT EXISTS (SELECT 1 FROM segments s WHERE s.raw_id = dt.raw_id)
     ORDER BY dt.raw_id
 """
 
 
 def discover_vad_cut(conn) -> list[str]:
-    """Return raw_ids that have diarization_turns but no raw_segments row yet."""
+    """Return raw_ids that have diarization_turns but no raw_segments row yet,
+    AND that have no segments rows yet either (defence-in-depth against
+    re-cutting an already-segmented raw_id — see the module comment above
+    VAD_CUT_DISCOVER_SQL)."""
     return [row[0] for row in conn.execute(VAD_CUT_DISCOVER_SQL).fetchall()]
 
 
@@ -877,7 +1070,16 @@ def _vad_cut_one(
     writes FLAC natively, no new dependency).
 
     Returns a dict:
-      {raw_id, segment_rows: [...], n_segments: int, error: str|None}
+      {raw_id, segment_rows: [...], turn_rows: [...], n_segments: int, error: str|None}
+
+    ``turn_rows`` (Speaker ID v2 Phase A2, docs/SPEAKER_ID_V2_PLAN.md §4 A2/§11.2) are
+    ``segment_turns`` rows built directly from the same ``turns`` this function already
+    receives -- one per cut clip whose enclosing diarization turn carries a real
+    ``SPEAKER_NN`` tag.  A turn with no tag or the VAD-only-fallback sentinel
+    ``SPEAKER_UNKNOWN`` produces zero turn rows for its clips (matches the existing
+    ``segment_turns`` contract: "row present" == "trustworthy tag", enforced identically
+    by ``speaker.py``'s ``_scan_sidecar()``) -- writing a fabricated single-speaker tag
+    for a VAD-only-fallback recording would be actively worse than leaving it untagged.
     """
     import soundfile as sf
     from pipeline.audio.bus import decode
@@ -885,6 +1087,11 @@ def _vad_cut_one(
     out_dir = _segments_out_dir(raw_id, source)
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = Path(wav_path).stem
+    # Same formula as speaker.py's RECORDING_KEY_BACKFILL_SQL (source + '/' +
+    # audio_path basename with the trailing '_segNNNNN.(flac|wav)' stripped) --
+    # computing it here retires the backfill's reason for existing on
+    # freshly-cut segments and is free (stem is already in hand).
+    recording_key = f"{source}/{stem}"
 
     try:
         wav48 = decode(str(wav_path), TARGET_SR)
@@ -892,6 +1099,7 @@ def _vad_cut_one(
             return {
                 "raw_id": raw_id,
                 "segment_rows": [],
+                "turn_rows": [],
                 "n_segments": 0,
                 "error": f"decode returned None/empty for {wav_path}",
             }
@@ -900,6 +1108,7 @@ def _vad_cut_one(
         wav16 = _audio_to_16k(wav48)
 
         segment_rows: list[dict] = []
+        turn_rows: list[dict] = []
         n_seg = 0
         today = datetime.date.today().isoformat()
 
@@ -925,6 +1134,8 @@ def _vad_cut_one(
                 sf.write(str(seg_path), clip, TARGET_SR, format="FLAC", subtype="PCM_16")
 
                 seg_id = _segment_id(seg_path)
+                v_start_r = round(v_start, 3)
+                v_end_r = round(v_end, 3)
                 segment_rows.append({
                     "id": seg_id,
                     "audio_path": str(seg_path),
@@ -939,7 +1150,19 @@ def _vad_cut_one(
                     "style": style,
                     "created_at": today,
                     "raw_id": raw_id,
+                    "recording_key": recording_key,
+                    "start_sec": v_start_r,
+                    "end_sec": v_end_r,
                 })
+                if speaker_tag and speaker_tag != "SPEAKER_UNKNOWN":
+                    turn_rows.append({
+                        "id": seg_id,
+                        "recording_key": recording_key,
+                        "speaker_tag": speaker_tag,
+                        "start_sec": v_start_r,
+                        "end_sec": v_end_r,
+                        "provenance": "segment_vad_cut",
+                    })
                 n_seg += 1
 
         del wav16  # free transient copy
@@ -947,6 +1170,7 @@ def _vad_cut_one(
         return {
             "raw_id": raw_id,
             "segment_rows": segment_rows,
+            "turn_rows": turn_rows,
             "n_segments": n_seg,
             "error": None,
         }
@@ -955,6 +1179,7 @@ def _vad_cut_one(
         return {
             "raw_id": raw_id,
             "segment_rows": [],
+            "turn_rows": [],
             "n_segments": 0,
             "error": str(exc),
         }
@@ -1095,6 +1320,10 @@ async def run_segment_vad_cut(
                     conn, run_id, "segment.vad_cut",
                     [r["id"] for r in seg_rows], "ok",
                 )
+
+            turn_rows = result.get("turn_rows") or []
+            if turn_rows:
+                upsert_rows(conn, "segment_turns", turn_rows, ["id"])
 
             # Always write raw_segments row — even for n_segments=0 — to mark
             # this raw_id as done so discovery never retries it.
