@@ -141,13 +141,20 @@ principled)
   the general tracking item.
 - **Owner decision 2026-07-29**: defer — not blocking Speaker ID v2 Phase B or anything else
   in flight. Logged here rather than acted on.
-- **How, if picked up** (owner's stated preference, not yet decided as final): per-speaker
-  classification with a pretrained gender model (e.g. a wav2vec2/ECAPA-based classifier) run
-  once per clustered `speakers.speaker_id` (~21,943 inferences), then propagated to every
-  segment under that speaker — cheap relative to per-segment (would be ~1.24M inferences) and
-  consistent with how `speaker.cluster` already treats `speaker_id` as the unit of identity.
-  Model choice, `speakers.gender` write path, and whether to also backfill legacy
-  `segments.gender` are all undecided.
+- **Progress 2026-07-30 — built, tested, not yet run corpus-wide (commit `bba3c08`)**: new
+  `speaker.gender` node (`pipeline/nodes/speaker_gender.py`), model
+  `audeering/wav2vec2-large-robust-24-ft-age-gender` (CC-BY-NC-SA-4.0, non-commercial internal
+  use), up to 3 sampled segments/speaker averaged, `GENDER_CONFIDENCE_MIN = 0.5` owner-
+  provisional threshold (not yet spot-checked against Cantonese ground truth). Writes a new
+  standalone `speaker_gender` table (keyed by `speaker_id`), NOT a `speakers` column —
+  `speaker.cluster` is `speakers`' sole full-row writer and reassigns speaker_id from scratch
+  every recompute, so a column living there would get silently clobbered back to `'unknown'`.
+  `manifest.py` LEFT JOINs it and prefers it over legacy `segments.gender`, same pattern as
+  Phase B's `speaker_id_local`. 17 new tests (13 node + 4 manifest), full suite green. **Not
+  yet run against the live catalog**: blocked by T14's chain_runner backlog pass holding the
+  DuckDB write lock — run `pipe run speaker.gender --limit 20` smoke test then a full
+  corpus-wide pass once that frees up, then re-export the manifest and report real
+  male/female/unknown counts here before closing this out.
 - **Depends on**: nothing. Independent of [[T41]]/[[T42]]/Speaker ID v2 Phase B/C/D.
 
 (T15 — see `done_task.md`: fully drained, 2026-07-17)
@@ -199,6 +206,32 @@ principled)
   - Historical context retained below (original problem statement + lever menu
     + the lever (2) `filter.acoustic` tuning result, already concluded — leave
     as-is, don't change).
+- **Progress 2026-07-30 — real backlog available, lever (3) running live, lever (4) queued
+  next**: new raw backlog confirmed (1,899 raw_files awaiting `ingest.probe`, 6,872 with zero
+  `raw_segments`, latest download 2026-07-28, 1,663 in the trailing 7 days) — exactly the
+  multi-hour GPU pass lever (4) has been waiting for. Kicked off
+  `pipe chain run --only 1,2,3,4,5 --devices cuda:0,cuda:1` in the background (both GPUs
+  95-98% utilized) to land the backlog through `segment.vad_cut` before ASR. **Plan once that
+  reaches round 6**: pull `asr.transcribe`/`asr.agreement` OUT of `chain run`'s strict
+  round-6-then-7 waterfall and run them instead via
+  `pipe chain stream --upstream asr.transcribe --downstream asr.agreement` — this is the
+  actual lever-(4) live-validation event flagged above as still outstanding. Resume
+  `chain run --only 8,9,10,11,12` afterward (idempotent anti-join makes this safe — rounds
+  6/7 will just no-op if `stream` already drained them).
+  **Finding, not yet investigated**: round 3 (`segment.diarize`) logged 792 distinct `rthk`
+  `.webm` raw files `soundfile`-unreadable ("Format not recognised"); the ffmpeg fallback in
+  `pipeline/audio/bus.py` appears to recover them (diarize keeps producing turns for
+  subsequent files, no fallback-failure lines seen) but this wasn't independently confirmed
+  file-by-file. A separate, earlier "correlation read fail" warning (also ~792, likely
+  `ingest.probe`'s metadata-correlation step, a different code path with no ffmpeg fallback)
+  looks cosmetic but hasn't been traced to its exact call site. Worth a source-triage look at
+  why this fraction of one source's recent downloads produce a container soundfile can't
+  parse — not chased further this session, out of scope for T14/T44.
+- **DuckDB single-writer lock note**: `metadata/corpus.duckdb` only allows one writer (in
+  fact one connection at all, including read-only) at a time — a second `pipe run`/pytest
+  invocation against the live catalog while `chain run` holds it open fails with
+  `IOException: Could not set lock`. Not a bug, just a constraint to plan around: don't launch
+  a second live-catalog process until the current one releases the file.
 - **What**: measured during the T7 chain resume run — `asr.agreement` (CPU-only stage)
   used only 471% CPU (4.7 of 48 cores, `load average` 7.06/48); during the preceding
   `asr.transcribe` stage each GPU sat at pool `target=1` using only ~2.7GB/24GB VRAM per
