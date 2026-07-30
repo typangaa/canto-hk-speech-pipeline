@@ -40,9 +40,18 @@ investigation time. `MANIFEST_DISCOVER_SQL` now LEFT JOINs `speakers` and uses
 segments whose embedding failed outright, ~24 corpus-wide). This is a BREAKING change to
 existing `speaker_id` values (owner-approved, not a compatible extension) -- a segment's
 `speaker_id` string in a fresh export will generally differ from a pre-2026-07-25 export,
-even though the segment itself didn't move. `segments.gender` is left untouched (`speakers.
-gender` is always `'unknown'` -- clustering never populates it -- so there is no gender
-signal to gain by switching).
+even though the segment itself didn't move.
+
+`gender` sourced from `speaker_gender` when present (T44, 2026-07-30)
+-----------------------------------------------------------------------
+`speakers.gender` is still always `'unknown'` (speaker.cluster never classifies it -- see
+speaker.py's module docstring (b) for why gender can't live in that table). `MANIFEST_
+DISCOVER_SQL` LEFT JOINs the new `speaker_gender` table (pipeline/nodes/speaker_gender.py,
+T44) on `sp.speaker_id`; `build_entry()` prefers its `male`/`female` value when present and
+falls back to legacy `segments.gender` (`NULL`/`'unknown'` for nearly the whole corpus)
+otherwise. A speaker not yet classified, or classified below the node's confidence
+threshold, still reports `'unknown'` -- coverage grows as `speaker.gender` runs, no export
+behavior change required on canto-tts's side.
 
 Text source
 -----------
@@ -217,7 +226,7 @@ MANIFEST_DISCOVER_SQL = """
         f.snr_db, f.dnsmos, f.english_ratio,
         t.tier,
         pp.plan, pp.n_punct, pp.n_no_pause, pp.n_short, pp.n_long,
-        s.recording_key, st.speaker_tag
+        s.recording_key, st.speaker_tag, sg.gender
     FROM segments s
     JOIN asr_agreement a ON s.id = a.id
     JOIN g2p g ON s.id = g.id
@@ -227,6 +236,7 @@ MANIFEST_DISCOVER_SQL = """
     LEFT JOIN quality_tiers qt ON s.id = qt.id
     LEFT JOIN pause_plan pp ON s.id = pp.id AND pp.provenance = 'pause_plan'
     LEFT JOIN segment_turns st ON s.id = st.id
+    LEFT JOIN speaker_gender sg ON sg.speaker_id = sp.speaker_id
     WHERE
         (f.pass = TRUE OR (f.pass IS NULL AND f.provenance IS NULL))
         AND (g.valid_fraction >= 0.80 OR (g.valid_fraction IS NULL AND g.provenance IS NULL))
@@ -328,7 +338,7 @@ def build_entry(row: tuple, asr_candidates: list[dict]) -> dict:
         snr_db, dnsmos, english_ratio,
         tier,
         pause_plan_raw, n_punct, n_no_pause, n_short, n_long,
-        recording_key, speaker_tag,
+        recording_key, speaker_tag, speaker_gender_val,
     ) = row
 
     text = best_text or ""
@@ -349,7 +359,7 @@ def build_entry(row: tuple, asr_candidates: list[dict]) -> dict:
         "sample_rate": int(sample_rate),
         "speaker_id": speaker_id or f"{source}_unk",
         "speaker_id_local": f"{recording_key}#{speaker_tag}" if speaker_tag else None,
-        "gender": gender or "unknown",
+        "gender": speaker_gender_val if speaker_gender_val in ("male", "female") else (gender or "unknown"),
         "style": style or "formal",
         "snr_db": round(float(snr_db), 1),
         "dnsmos": round(float(dnsmos), 2),

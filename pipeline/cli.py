@@ -496,6 +496,11 @@ async def _run_many_adapt_speaker_cluster(args: argparse.Namespace, conn) -> dic
     return await run_speaker_cluster(**kwargs)
 
 
+async def _run_many_adapt_speaker_gender(args: argparse.Namespace, conn) -> dict:
+    from pipeline.nodes.speaker_gender import run_speaker_gender
+    return await run_speaker_gender(conn=conn, device=args.device, limit=args.limit)
+
+
 def _dedup_scan_kwargs(args: argparse.Namespace, sources: list[str] | None) -> dict:
     """--min-recordings/--max-spread default to None so an unset flag falls through to
     dedup.py's module constants rather than overwriting them with None (same pattern as
@@ -677,6 +682,7 @@ RUN_MANY_ADAPTERS = {
     "speaker.embed": _run_many_adapt_speaker_embed,
     "speaker.cluster": _run_many_adapt_speaker_cluster,
     "speaker.turns": _run_many_adapt_speaker_turns,
+    "speaker.gender": _run_many_adapt_speaker_gender,
     "dedup.scan": _run_many_adapt_dedup_scan,
     "lang_screen.auto": _run_many_adapt_lang_screen_auto,
     "tier.assign": _run_many_adapt_tier_assign,
@@ -1077,6 +1083,18 @@ def cmd_run_embed_backfill(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_run_speaker_gender(args: argparse.Namespace) -> int:
+    import asyncio
+    import logging
+
+    from pipeline.nodes.speaker_gender import run_speaker_gender
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    result = asyncio.run(run_speaker_gender(device=args.device, limit=args.limit))
+    print(f"\nDone: {result}")
+    return 0
+
+
 def cmd_run_dedup_scan(args: argparse.Namespace) -> int:
     import asyncio
     import logging
@@ -1399,6 +1417,13 @@ def main() -> int:
     p_run_spk_turns.add_argument("--limit", type=int, default=None,
                                   help="process only the first N discovered recordings (testing)")
     p_run_spk_turns.set_defaults(func=cmd_run_speaker_turns)
+    p_run_spk_gender = run_sub.add_parser("speaker.gender", help="T44: per-speaker gender classification (audeering wav2vec2 age-gender model, GPU), anti-join discovery")
+    p_run_spk_gender.add_argument("--device", default="cuda:0",
+                                   help="torch device for the gender model (default: cuda:0)")
+    p_run_spk_gender.add_argument("--limit", type=int, default=None,
+                                   help="SMOKE TEST ONLY: cap candidate (speaker,segment) rows loaded "
+                                        "before grouping -- may under-sample some speakers")
+    p_run_spk_gender.set_defaults(func=cmd_run_speaker_gender)
     p_run_dedup = run_sub.add_parser("dedup.scan", help="T43: cross-recording duplicate-audio detection (CPU, whole-scope recompute); feeds filter.decide's duplicate_audio gate")
     p_run_dedup.add_argument("--min-recordings", type=int, default=None,
                               help="minimum DISTINCT recordings a normalized text must appear in "

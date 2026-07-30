@@ -29,7 +29,7 @@ def _row(**overrides):
         35.2, 3.8, 0.02,
         "silver",
         None, None, None, None, None,
-        "youtube/x", "SPEAKER_00",
+        "youtube/x", "SPEAKER_00", None,
     )
     if not overrides:
         return base
@@ -41,7 +41,7 @@ def _row(**overrides):
         "snr_db", "dnsmos", "english_ratio",
         "tier",
         "pause_plan_raw", "n_punct", "n_no_pause", "n_short", "n_long",
-        "recording_key", "speaker_tag",
+        "recording_key", "speaker_tag", "speaker_gender_val",
     ]
     d = dict(zip(fields, base))
     d.update(overrides)
@@ -81,6 +81,30 @@ def test_build_entry_none_gender_style_default_unknown_formal():
 def test_build_entry_missing_created_at_falls_back_to_today():
     entry = build_entry(_row(created_at=None), [])
     assert entry["created_at"]  # non-empty ISO-ish string
+
+
+# ---------------------------------------------------------------------------
+# speaker_gender_val -- T44 per-speaker classification (2026-07-30)
+# ---------------------------------------------------------------------------
+
+def test_build_entry_speaker_gender_overrides_legacy_gender():
+    entry = build_entry(_row(gender="male", speaker_gender_val="female"), [])
+    assert entry["gender"] == "female"
+
+
+def test_build_entry_falls_back_to_legacy_gender_when_not_yet_classified():
+    entry = build_entry(_row(gender="male", speaker_gender_val=None), [])
+    assert entry["gender"] == "male"
+
+
+def test_build_entry_speaker_gender_unknown_falls_back_to_legacy_gender():
+    entry = build_entry(_row(gender="male", speaker_gender_val="unknown"), [])
+    assert entry["gender"] == "male"
+
+
+def test_build_entry_both_unset_defaults_to_unknown():
+    entry = build_entry(_row(gender=None, speaker_gender_val=None), [])
+    assert entry["gender"] == "unknown"
 
 
 # ---------------------------------------------------------------------------
@@ -367,8 +391,8 @@ def test_discover_joins_pause_plan_when_present(scratch_conn):
 
     ag1 = next(row for row in discover(conn) if row[0] == "ag1")
     sv1 = next(row for row in discover(conn) if row[0] == "sv1")
-    assert ag1[-7] == "[]"  # pp.plan
-    assert sv1[-7] is None  # no pause_plan row for silver -> LEFT JOIN NULL
+    assert ag1[-8] == "[]"  # pp.plan
+    assert sv1[-8] is None  # no pause_plan row for silver -> LEFT JOIN NULL
 
 
 def test_discover_min_tier_auto_gold_includes_gold_excludes_silver(scratch_conn):

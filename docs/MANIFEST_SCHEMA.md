@@ -404,7 +404,11 @@ cluster-vs-fallback signal the manifest carries.
 | `female` | Female voice |
 | `unknown` | Could not determine |
 
-**Source**: May be inferred from speaker clustering, program metadata, or left as `unknown`.
+**Source** (T44, 2026-07-30): per-speaker classification via `speaker.gender`
+(`pipeline/nodes/speaker_gender.py`, `audeering/wav2vec2-large-robust-24-ft-age-gender`),
+propagated to every segment under that `speaker_id`; falls back to `unknown` for speakers not
+yet classified or below the node's confidence threshold. Not yet empirically validated
+against Cantonese ground truth -- see that module's docstring caveat.
 
 ---
 

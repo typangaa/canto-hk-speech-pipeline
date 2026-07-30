@@ -533,6 +533,26 @@ ALTER TABLE speakers ADD COLUMN IF NOT EXISTS provenance TEXT;
 -- is literature-standard, provisional pending T1 QA ground truth growth -- see DECISIONS.md.
 ALTER TABLE speakers ADD COLUMN IF NOT EXISTS centroid_cosine DOUBLE;
 
+-- T44 (2026-07-30): per-SPEAKER (not per-segment) gender classification, kept in its own
+-- table rather than as a `speakers` column -- speaker.cluster is `speakers`' sole full-row
+-- writer (see speaker.py module docstring (b)) and reassigns speaker_id labels from scratch
+-- on every recompute, so a column living inside `speakers` would be silently wiped on the
+-- next recluster. speaker.gender is a separate node keyed by speaker_id; a LEFT JOIN at
+-- manifest-build time survives reclusters cleanly -- a speaker_id that no longer exists
+-- after a recluster just stops matching, and the new speaker_id it was split/merged into
+-- gets picked up by speaker.gender's normal anti-join discovery on its next run.
+CREATE TABLE IF NOT EXISTS speaker_gender (
+    speaker_id          TEXT PRIMARY KEY,
+    gender              TEXT,   -- 'male' | 'female' | 'unknown' (low-confidence or child-dominant)
+    female_prob         DOUBLE,
+    male_prob           DOUBLE,
+    child_prob          DOUBLE,
+    age_estimate        DOUBLE, -- years, from the model's age regression head
+    n_segments_sampled  INTEGER,
+    provenance          TEXT,
+    created_at          TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
 -- T39 (2026-07-25, docs/SPEAKER_RECLUSTER_PLAN.md Phase 1): recording-scoped
 -- linkage, groundwork for the two-stage speaker re-clustering rewrite (Phase
 -- 2, not yet built). recording_key = source || '/' || stem, stem = the
