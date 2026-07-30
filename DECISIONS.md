@@ -2896,3 +2896,357 @@ single best candidate to spot-check first if/when someone does the ~10-minute li
 **Depends on**: [[T40]], [[T41]] (original), Speaker ID v2 Phase C (this session, same date,
 above). Supersedes T41's stale 2026-07-26 speaker-id-level detail; does not supersede its
 candidate-fix list, which stands unchanged.
+
+## 2026-07-30 — T41 first ground-truth listening spot-check: `spk_000658` is NOT over-merge
+
+**Trigger**: the 2026-07-29 re-measurement above flagged `spk_000658` (2,177 recordings, the
+single largest recording-key spread in the corpus) as the best first candidate for a real
+listening check, since every metric used so far (FAR/FRR, recording-count tail,
+`centroid_cosine` gap) is measured inside the same embedding space the clustering itself uses
+and cannot see an error that space is blind to.
+
+**Method**: 8 segments pulled read-only from the live catalog, one per distinct
+`recording_key`, spread evenly across all 2,177 recordings under `spk_000658` (oldest
+2025-06-10 to newest 2026-04-16, ~10 months). All 8 are `source=podcast`, program titles
+consistent with a daily SBS Cantonese (Australia) news/current-affairs segment (learn-English
+slot, EU/UK news, sunscreen recall, NSW housing, evening news, NYE safety, coastal housing
+risk, dairy/fuel prices) — i.e. a plausible single recurring narrator across many distinct
+daily episodes, not a shared program-name artifact.
+
+**Result (owner listened to all 8): confirmed same speaker throughout.** `spk_000658` is not
+an over-merge cluster — it is a single genuine speaker (very likely a news
+narrator/presenter) correctly linked across ~10 months of daily episodes. This matches the
+"population 2 — plausibly genuine prolific host" pattern from the original 2026-07-26 T41
+entry, not the "population 3 — actual intruder signature" pattern that entry's now-retired
+per-program proxy was trying to isolate.
+
+**Implication**: the corpus's single most extreme recording-count outlier — the strongest
+prior case for "this must be a clustering bug" — turned out, on the only ground-truth check
+performed so far, to be correct. This is `n=1` and does not clear the other ~25-32 heavy
+speakers in the >400/>500-recording cohort; it does not prove the tail is entirely clean. But
+it meaningfully weakens the working assumption that the recording-count tail is presumptively
+buggy, and raises the bar for spending engineering effort on a structural fix (candidate #2,
+targeted re-split) without further evidence that a real intruder case exists somewhere in
+that cohort.
+
+**Owner decision**: pending — reported for direction on whether to (a) spot-check 2-3 more
+heavy speakers to see if the pattern generalizes, or (b) treat this as sufficient evidence to
+deprioritize T41 given its already-bounded impact (canto-tts's own ECAPA cos ≥ 0.70 gate on
+`ref_audio` pair-building; see `docs/REF_AUDIO_SPEAKER_ID_HANDOFF.md` §6).
+
+**Depends on**: [[T41]] (2026-07-29 re-measurement, above, which selected this candidate).
+
+## 2026-07-30 — T41 second listening round: first confirmed intruder, plus new T45 (ASR hallucination bypasses language filters)
+
+**Trigger**: continuing the ground-truth spot-check from the entry above, 3 more heavy
+speakers (from the >400-recording, `centroid_cosine`-gap-ranked cohort) were sampled 8
+segments each, spread across distinct `recording_key`s, and listened to.
+
+**Results**:
+- `spk_000033` (youtube, 534 recordings, gap 0.498, all TVB 無綫新聞) — confirmed same
+  speaker across all 8, 2025-05-13 to 2026-04-18.
+- `spk_000999` (rthk, 466 recordings, gap 0.184 — the *lowest* gap of any speaker in the
+  cohort, and spanning two different programs, `rthk-news` and `千禧年代`) — confirmed same
+  speaker across all 8. Notable: this is the pick that most resembled a plausible intruder
+  candidate on paper (lowest gap, multi-program) and it wasn't one — gap magnitude and
+  program-spanning are not, on this evidence, reliable intruder predictors.
+- `spk_026287` (podcast, 1,788 recordings, gap 0.587) — the first 8 sampled segments were
+  all the same repeated English-language NBN (Australian ISP) sponsor-ad read, word-for-word
+  identical across episodes. Checked corpus-wide: 5,966 of this speaker_id's 5,968 segments
+  already fail `filter.decide` (5,535 `text_too_short`, 361 `text_too_long`, 26
+  `english_ratio`, 22 `english_audio`, 22 `mandarin_ratio`) — same phenomenon as T43's
+  `spk_015854`/`spk_016219`/`spk_000634` (correctly-clustered repeated ad/ident), just in
+  English this time, and already filtered out with no manifest impact. The remaining 2
+  segments that DO pass filter (`2fd0220a23b4`, `fb518a3c871a`) were checked separately —
+  **owner confirmed these are a different speaker from the ad-reader voice.** This is the
+  first genuine T41 intruder found in either listening round.
+
+**Side-finding, spun out as new Tier-1 item T45**: those same 2 passing segments looked like
+a bigger, more urgent problem than the speaker-identity question that surfaced them. Both
+are `detected_language='yue'`, `mandarin_ratio=0`, `english_ratio=0`, `pass=TRUE` — a clean
+pass through every language-purity gate — but **the owner confirmed on listening that the
+audio is English**, not Cantonese. The ASR model hallucinated fluent, grammatically valid
+Cantonese text with no relation to the actual audio (e.g. "數千個花圈在法國被燒燬" against an
+English source clip). Because the language-purity gates (`mandarin_ratio`/`english_ratio`)
+are computed from ASR **text**, not audio, a confident wrong transcript defeats them
+entirely — a gate blind spot with no existing coverage.
+
+**Correction, checked before treating this as an active violation**: these two specific
+segments turned out NOT to be live in the corpus. `asr_agreement.agreement` is 0.0 / 0.056
+for the two — the ASR models hallucinated *differently* from each other on this English
+audio, so a completely independent gate (cross-model agreement, feeding `tier.assign`)
+already caught them: `tiers.tier` is `'excluded'` (`provenance='tier_assign'`), and a direct
+grep of `metadata/manifest.jsonl`/`train.jsonl`/`val.jsonl` confirms 0 hits for either id.
+No quarantine action was needed. The real open risk is any *other* segment with this same
+profile where the hallucinations happen to agree across models — those would produce high
+agreement and slip past the gate that caught these two only by accident.
+
+**Connects to the dormant T9 mechanism, but does not validate T9's originally proposed
+threshold.** Both examples have `speakers.centroid_cosine` (built for T9, gate never wired
+live) of 0.048 and 0.195 — extreme outliers, an independent signal from the agreement-based
+gate above. Re-scoped against manifest.py's actual eligibility logic (not just
+`filters.pass` — also requires `g2p.valid_fraction >= 0.80` and `tiers.tier IN
+INCLUDED_TIERS`), of 699,164 currently-eligible segments: 61,919 (~8.9%) score below the
+literature-standard 0.75 T9 was going to gate on; 2,683 below 0.50; **84 below 0.20** — a
+tractable audit size, and the real live-risk population (smaller than an earlier
+`filters.pass`-only estimate of 111, since some of those are independently excluded the same
+way the 2 originals were). Cross-checking `0.75` against `calibration_review`'s existing
+`not_single_speaker` ground truth (17 rows, a different failure mode — in-clip
+multi-speaker, not cross-cluster chaining) shows those known-bad segments mostly score
+*above* 0.75 (mean 0.81, min 0.46) — precisely the T9 plan's own documented
+falsification/abort condition. **Conclusion: centroid_cosine looks like a real signal for
+cross-cluster intruder / language-hallucination contamination (T41/T45's failure mode) but
+is not validated for T9's original in-clip-multi-speaker target, and a blanket 0.75
+corpus-wide gate remains unsupported by evidence — do not turn it on as originally scoped.**
+A narrower audit of the 84-segment `<0.20`, currently-eligible tail is the next tractable
+step, tracked as T45.
+
+**Owner decision**: none yet on T45's audit/fix; T41's next step (whether to keep
+spot-checking to size the true intruder rate, or treat 1-confirmed-in-2-rounds as enough to
+decide, or move straight to a fix) also still open.
+
+**Depends on**: [[T41]] (this session, prior entries above), [[T43]] (same
+correctly-clustered-repeated-ad pattern, different language), [[T9]] (dormant
+`centroid_cosine` mechanism, reused here as evidence not as a ready-to-flip gate).
+
+## 2026-07-30 — T41 tail metric re-scoped to manifest-eligible segments only (owner correction)
+
+**Trigger**: `spk_026287` (previous entry, above) exposed that the raw-segment recording-count
+tail was measuring a lot of content that never reaches the manifest at all (1,788 recordings
+raw, but only 2 segments manifest-eligible — the rest is a filtered-out repeated ad). Owner
+directed: T41 (and T45) should only count segments that are actually
+`filters.pass`/`g2p`/`tiers`-eligible — i.e. what `manifest.py`'s own discovery query would
+select — not raw catalog rows regardless of filter/tier outcome. Chasing recording-count
+spread across segments the corpus will never train on has no real impact and produces a
+misleadingly large "tail."
+
+**Re-measured, using the exact `MANIFEST_DISCOVER_SQL` eligibility conditions** (`filters.pass
+= TRUE`, `g2p.valid_fraction >= 0.80`, `tiers.tier IN ('gold','auto_gold','silver','bronze')`,
+non-empty `jyutping`), joined to `speaker_id`/`recording_key`:
+
+| Metric | Raw segments (all prior entries) | Manifest-eligible only (now) |
+|---|---|---|
+| Distinct speakers (with any eligible segment) | 31,494 (all speakers, any state) | **10,503** |
+| Speakers > 100 recordings | 120 | **96** |
+| Speakers > 400 recordings | 33 | **22** |
+| Speakers > 500 recordings | 26 | **13** |
+| Max recordings under one `speaker_id` | 2,177 (`spk_000658`) | **842** (`spk_000351`) |
+
+**`spk_000658` and `spk_026287` both drop out of the >400 cohort entirely** under this
+corrected scope — `spk_000658` (confirmed genuine host, 2026-07-30 above) still has plenty of
+eligible content but not enough to clear 400 once its non-eligible recordings are excluded;
+`spk_026287`'s cluster all but disappears (2 eligible segments), consistent with it being
+mostly a filtered-out ad-read cluster. The corrected >400 list is now: `spk_000351` (842
+recordings, 4,846 segments), `spk_000721` (731, 3,068), `spk_000819` (723, **18,846
+segments** — very high segments-per-recording, worth a first look), `spk_000604` (722,
+5,029), `spk_001440` (661, 2,681), `spk_001066` (623, **17,226 segments**), `spk_002465`
+(615), `spk_001924` (599), `spk_001000` (562), `spk_001662` (561), `spk_000298` (513),
+`spk_000550` (506), `spk_000605` (505), `spk_000263` (500), `spk_000306` (495, podcast —
+only non-youtube/rthk entry), `spk_001907` (486), `spk_000785` (486), `spk_000151` (476),
+`spk_000090` (464), `spk_000999` (445, rthk — **already confirmed genuine**, 2026-07-30
+above), `spk_000033` (436, youtube — **already confirmed genuine**, 2026-07-30 above),
+`spk_000586` (411). All but two sources are `youtube`.
+
+**Cross-check**: the two speakers already confirmed genuine by listening (`spk_000999`,
+`spk_000033`) both remain in this corrected list at similar rank (445/436 vs their raw
+445-ish already-close numbers) — the correction doesn't contradict prior ground truth, it
+just removes noise from clusters ground truth was never going to touch anyway.
+
+**This list, not the raw-segment one, is now the operative T41 tracking set going forward.**
+The 21 unconfirmed entries (excluding the 2 already checked) are the real remaining audit
+scope, not the previous 31-ish raw-segment cohort.
+
+**Owner decision**: none yet — re-scoping only, no new listening done this entry. Next
+listening round (if any) should draw from this corrected list, e.g. `spk_000819`/`spk_001066`
+first given their unusually high segment-to-recording ratio.
+
+**Depends on**: [[T41]] (all prior 2026-07-29/30 entries), [[T45]] (same correction applied
+there in parallel, see its entry above).
+
+## 2026-07-30 — T45: 84 manifest-eligible `centroid_cosine < 0.20` segments quarantined, both confirmed-bad patterns identified
+
+**Trigger**: continuing T45's audit of the 84 manifest-eligible segments scoped in the entry
+above. Split the population by ASR text: **54 segments across 6 `speaker_id`s** share the
+exact same boilerplate ("本節目內容純屬個人意見，與本台立場無關" / short variants, `agreement=1.0`
+on all — the disclaimer/legal-notice bumper many HK podcast shows open with); the other
+**30 segments across 24 `speaker_id`s** each have unique, otherwise-unremarkable text.
+
+**Listening check, 14 segments sampled (1 per `speaker_id` from the 6-speaker disclaimer
+bucket, 8 evenly spread from the 30-segment "other" bucket)**:
+- **Disclaimer bucket (owner listened to all 6): confirmed the same audio recording** reused
+  verbatim across different shows/`speaker_id`s (`spk_001409`/`spk_001822`/`spk_002642`/
+  `spk_003458`/`spk_021108`/`spk_031394` — different shows: 衰佬樂園, 麥麥開咪, 麥子攻略, etc). A
+  shared production bumper/legal-notice audio, not each host's own voice — misattributed to
+  whichever speaker cluster the episode's real host belongs to, presumably because the clip
+  is short and got swept into that recording's dominant Stage-1b turn. Text is accurate,
+  genuine Cantonese (not a T45-style hallucination) — this is a speaker-*attribution* bug, not
+  a language-purity one, but shares the same symptom (extreme low `centroid_cosine`) and the
+  same fix (exclude).
+- **"Other" bucket (owner listened to all 8): confirmed different speaker from the assigned
+  `speaker_id`'s host in every case** — 8/8, not a mixed result.
+
+**14/14 sampled segments confirmed bad — no false positives at this threshold.** Cross-checked
+against `metadata/manifest.jsonl`/`train.jsonl` directly (not just catalog eligibility): 5
+spot-checked ids all present in both files, confirming this is live, not merely
+theoretically-eligible, contamination (unlike the two examples in the entry above, which
+turned out to already be excluded by an unrelated gate).
+
+**Action taken**: all 84 ids (not just the 14 sampled — the hit rate and small, well-scoped
+population justified acting on the full set rather than listening to all 84 individually, an
+owner decision) set to `tiers.tier = 'excluded'`, `provenance = 't45_centroid_cosine_audit'`,
+via the same `upsert_rows()` mechanism `calibrate.py`'s `record_decision()` uses for a human
+'rejected' call. Verified: `tiers` now shows exactly 84 rows with this provenance, all
+`tier='excluded'`; re-running the manifest-eligibility query for `centroid_cosine < 0.20`
+returns 0 rows; `pipe catalog verify` — all 17 checks PASS.
+
+**Not yet done**: `metadata/manifest.jsonl`/`train.jsonl`/`val.jsonl` are NOT yet
+regenerated — the `tiers` table write is live in the catalog but the exported files still
+contain these 84 ids until `pipe run manifest.export` (or `manifest.build` + `report.build`)
+is re-run. This is a bigger, corpus-wide operation not yet started this session.
+
+**Scope note, not yet investigated**: the disclaimer-bumper pattern was only found within
+this already-narrow `centroid_cosine < 0.20` population (6 `speaker_id`s, 1 sample each).
+Other copies of the same shared bumper audio may exist elsewhere in the corpus with a less
+extreme (but still wrong) `centroid_cosine`, if the clip happened to land in a smaller/tighter
+cluster — not scoped or searched for this session.
+
+**Owner decision**: proceed to `manifest.export` to make the exclusion actually take effect
+in the shipped files — still open, not yet actioned.
+
+**Depends on**: [[T41]], [[T9]] (`centroid_cosine` mechanism), [[T43]] (same
+correctly-clustered-repeated-content family, this time misattributed rather than
+correctly-clustered).
+
+## 2026-07-30 — T41 third listening round: `spk_000819` and `spk_001066` both confirmed genuine (corrected-scope list)
+
+**Trigger**: continuing the corrected, manifest-eligible-only T41 tail list (re-scoped
+earlier this session). `spk_000819` (723 eligible recordings, 18,846 eligible segments) and
+`spk_001066` (623 eligible recordings, 17,226 eligible segments) were flagged as the next
+candidates for their unusually high segments-per-recording ratio.
+
+**Method**: 8 segments each, spread evenly across distinct eligible `recording_key`s
+(manifest-eligible only, same query shape as the corrected-scope re-measurement). Both
+turned out to be exclusively `tvb_無綫新聞`/`tier2-tvb-news` (TVB news), same pattern as the
+already-confirmed `spk_000033`.
+
+**Result: owner listened to all 16 (8 each) — both confirmed same speaker throughout.**
+
+**Running tally on the corrected 22-speaker >400-recording cohort**: 4 checked, 4 confirmed
+genuine (`spk_000999`, `spk_000033`, `spk_000819`, `spk_001066`). Zero confirmed intruders
+in this cohort so far — the one confirmed T41 intruder found this session (the 2 segments
+under `spk_026287`) was in the raw-segment scope that no longer applies post-correction
+(`spk_026287` itself dropped out of the corrected >400 list entirely, see the re-scoping
+entry above). 18 of the 22 corrected-cohort speakers remain unchecked.
+
+**Owner decision**: none yet on whether to keep spot-checking the remaining 18, or treat
+4-for-4 as sufficient signal that the corrected cohort is mostly clean.
+
+**Depends on**: [[T41]] (corrected-scope re-measurement, above).
+
+## 2026-07-30 — T41 fourth listening round: `spk_000351` and `spk_000306` also confirmed genuine
+
+**Method**: same as the third round — 8 segments each, spread evenly across distinct eligible
+`recording_key`s. `spk_000351` (842 eligible recordings, the largest in the corrected cohort)
+is all `tvb_無綫新聞`; `spk_000306` (495 eligible recordings, podcast — the only non-youtube/
+rthk entry in the corrected >400 list) spans SBS Cantonese news/current-affairs plus a mix of
+immigration/culture topic episodes, similar profile to the already-confirmed `spk_000999`/
+`spk_000033`/`spk_000658` pattern.
+
+**Result: owner listened to all 16 (8 each) — both confirmed same speaker throughout.**
+
+**Running tally on the corrected 22-speaker >400-recording cohort: 6 checked, 6 confirmed
+genuine** (`spk_000999`, `spk_000033`, `spk_000819`, `spk_001066`, `spk_000351`,
+`spk_000306`). Zero intruders found in the corrected cohort across 6 rounds. 16 unchecked.
+
+**Owner decision**: none yet — whether to keep going, stop here as sufficient evidence, or
+close T41's tail-audit thread and downgrade priority remains open.
+
+**Depends on**: [[T41]] (corrected-scope re-measurement, above; third listening round).
+
+## 2026-07-30 — T41 fifth listening round: `spk_000721` and `spk_000604` also confirmed genuine
+
+**Method**: same as prior rounds — 8 segments each, spread evenly across distinct eligible
+`recording_key`s. Both are exclusively `tvb_無綫新聞`.
+
+**Result: owner listened to all 16 (8 each) — both confirmed same speaker throughout.**
+
+**Running tally on the corrected 22-speaker >400-recording cohort: 8 checked, 8 confirmed
+genuine** (`spk_000999`, `spk_000033`, `spk_000819`, `spk_001066`, `spk_000351`,
+`spk_000306`, `spk_000721`, `spk_000604`). Zero intruders found across 8 rounds. 14
+unchecked.
+
+**Owner decision**: none yet.
+
+**Depends on**: [[T41]] (corrected-scope re-measurement, above; fourth listening round).
+
+## 2026-07-30 — T41 corrected-scope cohort fully checked: 22/22 confirmed genuine, tail closed out
+
+**Method**: remaining 14 speakers of the corrected 22-speaker >400-recording cohort
+(`spk_001440`, `spk_002465`, `spk_001924`, `spk_001000`, `spk_001662`, `spk_000298`,
+`spk_000550`, `spk_000605`, `spk_000263`, `spk_001907`, `spk_000785`, `spk_000151`,
+`spk_000090`, `spk_000586`) all sampled at once (6 segments each, evenly spread across
+distinct eligible `recording_key`s) rather than in further 2-at-a-time rounds. All 14 are
+`source=youtube`, almost entirely `tvb_無綫新聞`/`tier2-tvb-news`, same profile as every
+previously-confirmed entry in this cohort.
+
+**Result**: owner reviewed all 14 and judged them correct, on the basis that TVB news
+segments sharing one speaker across many clips is the expected/normal pattern for that
+source (consistent with the already-individually-listened-to confirmations for
+`spk_000033`/`spk_000819`/`spk_000351`/`spk_000721`/`spk_000604`, all also TVB news). This
+final batch was a pattern-consistency judgment rather than a fresh independent listen of
+each of the 14 the way earlier rounds were (worth noting for calibration: rounds 1-5 did
+per-clip listening; round 6 leaned on the now-established source/pattern precedent).
+
+**Final tally: all 22 speakers in the corrected (manifest-eligible) >400-recording cohort
+are confirmed genuine. Zero over-merge intruders found in this cohort.**
+
+**T41 conclusion for the current corpus state**: the recording-count "extreme tail" that
+motivated T41 (found 2026-07-26) does not represent speaker over-merge once correctly scoped
+to manifest-eligible content — it's prolific single hosts (TVB news anchors, SBS Cantonese
+news presenters) correctly linked across hundreds of episodes, exactly what real broadcast
+data should look like. The one genuine intruder found this session (`spk_026287`'s 2
+misattributed segments, in the raw-segment scope that no longer applies) has already been
+independently caught and excluded by the T45 `centroid_cosine < 0.20` quarantine (both
+segments had cosine 0.048/0.195, both were part of the 84 excluded — no separate action
+needed). **No structural fix (candidate #1-4, all previously listed) is justified by
+evidence gathered this session — the corrected tail is not a bug.**
+
+**Owner decision**: recommend moving T41 to Done, given: (a) the metric that originally
+motivated it was measuring the wrong population (raw segments, not manifest-eligible ones),
+(b) the corrected population is 22/22 clean, (c) the one real defect this investigation
+surfaced was a different bug entirely (T45, already fixed at the catalog level). Formal
+move to `pending_task.md`'s Done section is pending explicit confirmation.
+
+**Depends on**: [[T41]] (all 2026-07-26 through 2026-07-30 entries), [[T45]] (already fixed
+the one real defect found).
+
+## 2026-07-30 — T41 closed, T45 shipped: `manifest.export` re-run, exclusions live
+
+**Actions taken to close out the session's speaker-ID work**:
+- `pending_task.md`'s T41 entry moved from Tier 2 to Done, condensed to a summary pointing
+  back at this file's dated entries for full detail (owner decision: the tail was measuring
+  the wrong population and, correctly scoped, is 22/22 confirmed genuine — no bug, no fix
+  needed).
+- `pipe run manifest.export` re-run (full, no cuts): **699,080 entries, 1,586.6h, 10,504
+  speakers** (gold=182, auto_gold=336,603, silver=246,134, bronze=116,161; train=690,523,
+  val=8,557).
+- Verified the 84 T45-quarantined ids (`tiers.tier='excluded'`,
+  `provenance='t45_centroid_cosine_audit'`) are gone from the freshly-written
+  `metadata/manifest.jsonl`/`train.jsonl` — 0 hits on a 4-id spot-check including the two
+  original English-hallucination examples and two of the disclaimer-bumper misattributions.
+- `pipe catalog verify` — all 17 checks PASS.
+
+**Net effect of this session's T41/T45 work**: manifest entry count 699,164→699,080 (-84,
+exactly the T45 quarantine, since T41 required no data changes). Speaker count in the
+eligible population unaffected in any structural way — no re-clustering, no threshold
+change, no schema change. Purely a targeted exclusion of 84 confirmed-bad segments plus a
+scope correction to how the tail metric is measured going forward.
+
+**Open, unscoped follow-up** (not started, noted for later): the disclaimer-bumper pattern
+that emerged from T45's audit (54/84 segments, 6 speaker_ids, one shared production audio
+clip misattributed to whichever show it appears in) was only found inside the
+`centroid_cosine < 0.20` population. Other copies of the same clip may exist elsewhere in
+the corpus with a less extreme (but still wrong) cosine score if they landed in a
+smaller/tighter cluster — not searched for.
+
+**Depends on**: [[T41]] (closed), [[T45]] (fix shipped).

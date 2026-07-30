@@ -14,7 +14,67 @@ Source: round-2 post-execution review of `docs/archive/PIPELINE_REVIEW_2026-07-1
 
 ## 🔴 Tier 1 — data-trust-critical, do first
 
-(none currently — T39 done 2026-07-25, see Done section)
+### T45. ASR hallucination bypasses language filters — English audio passes as verified Cantonese (found 2026-07-30)
+
+- **What**: found while ground-truth spot-checking [[T41]]. Two segments (`2fd0220a23b4`,
+  `fb518a3c871a`, both under `speaker_id=spk_026287`, recordings
+  `podcast/20250710_sbs廣東話新聞...` / `podcast/20250811_sbs廣東話新聞...`) are `filters.pass
+  = TRUE`, `detected_language = 'yue'` (confidence 0.5 / 1.0), `mandarin_ratio = 0` /
+  `english_ratio = 0` — i.e. clean pass through every language gate. **Owner listened to
+  both: the audio is English.** The ASR (`Qwen3-ASR-1.7B+Cantonese`) hallucinated fluent,
+  grammatically valid Cantonese text (e.g. "數千個花圈在法國被燒燬") that has nothing to do with
+  the actual audio content. Because `mandarin_ratio`/`english_ratio` are computed from the
+  ASR **text**, not the audio, a confident wrong transcript sails straight through every
+  language gate — a real blind spot with no existing coverage.
+- **Correction (checked before acting): these 2 specific segments are NOT currently live in
+  the corpus.** `asr_agreement.agreement` is 0.0 / 0.056 for the two (the ASR models
+  hallucinated *differently* from each other, so cross-model agreement independently caught
+  them) — `tiers.tier` is already `'excluded'` (`provenance='tier_assign'`), and a direct
+  grep of `metadata/manifest.jsonl`/`train.jsonl`/`val.jsonl` confirms 0 hits for either id.
+  No quarantine action was needed for these two. **The real, still-open risk is other
+  segments with the same profile** (low `centroid_cosine`, hallucinated-but-fluent text)
+  where the ASR models happen to hallucinate *consistently* with each other, which would
+  produce high agreement and slip past the gate that caught these two by accident.
+- **Signal that did catch these two, incidentally**: `speakers.centroid_cosine` (built for
+  [[T9]], gate never turned on) is **0.048** and **0.195** — both extreme outliers within
+  their cluster. This is a different, independent signal from the agreement-based gate above.
+- **Scoped properly (re-run against manifest.py's actual eligibility logic, not just
+  `filters.pass`)**: of the 699,164 segments that pass every other manifest-eligibility gate
+  (`filters.pass`, `g2p.valid_fraction >= 0.80`, `tiers.tier IN INCLUDED_TIERS`),
+  centroid_cosine distribution: below 0.75 → 61,919 (way too many to blindly cut — see the T9
+  falsification note below); below 0.50 → 2,683; **below 0.20 → 84**. This 84-segment
+  population is the real, currently-live-eligible risk set — a tractable audit size.
+- **T9's blanket 0.75 cutoff is NOT supported by existing ground truth — do not just flip
+  the gate on.** Cross-checked against `calibration_review`'s existing `not_single_speaker`
+  flags (17 rows, a different failure mode — within-clip multi-speaker, not cross-cluster
+  chaining): mean centroid_cosine 0.81, min 0.46 — these known-bad segments mostly score
+  *above* 0.75, which is exactly the T9 plan's own documented abort condition. Centroid
+  cosine looks like a strong signal for *this* failure mode (cross-cluster intruder / T41
+  chaining) but an unreliable one for T9's original target (in-clip multi-speaker), and n=2
+  is nowhere near enough to calibrate a real threshold for the former either.
+- **✅ Audited and quarantined 2026-07-30 — all 84 segments excluded.** Split by ASR text:
+  54 segments / 6 `speaker_id`s share one boilerplate disclaimer sentence (agreement=1.0
+  each); 30 segments / 24 `speaker_id`s have unique text. Sampled 14 (6 disclaimer + 8
+  other), owner listened to all: **14/14 confirmed bad** — the disclaimer bucket is one
+  shared bumper-audio clip reused verbatim across different podcast shows and misattributed
+  to whichever show's host cluster it landed near (attribution bug, not language-purity —
+  text is genuine accurate Cantonese); the "other" bucket is 8/8 confirmed a different real
+  speaker than the assigned `speaker_id`'s host. Cross-checked 5 sampled ids directly against
+  `metadata/manifest.jsonl`/`train.jsonl` — all present (this population was live
+  contamination, unlike the 2 examples above). Given the 14/14 hit rate on a small, tightly
+  bounded population, owner decided to act on all 84 rather than listen individually to the
+  rest: all set `tiers.tier='excluded'`, `provenance='t45_centroid_cosine_audit'`. Verified:
+  0 remain in the manifest-eligible `<0.20` population; `pipe catalog verify` 17/17 PASS.
+- **✅ `manifest.export` re-run 2026-07-30** once both T41 and T45 were wrapped (deferred
+  from immediately after the quarantine, per owner decision, to run once at the end): fresh
+  export is 699,080 entries / 1,586.6h / 10,504 speakers. Confirmed 0 hits for the 84
+  quarantined ids in `metadata/manifest.jsonl`/`train.jsonl`. `pipe catalog verify` 17/17
+  PASS. **T45 is now fully shipped — nothing further required for this pass.** Still
+  unscoped: other copies of the same disclaimer-bumper audio may exist outside the `<0.20`
+  population if they landed in a tighter cluster — not searched for, a candidate for a future
+  pass if revisited.
+- **Depends on**: found via [[T41]] ground-truth spot-check; reuses [[T9]]'s
+  `speakers.centroid_cosine` column (mechanism only, not its proposed 0.75 gate).
 
 ---
 
@@ -106,84 +166,6 @@ Source: round-2 post-execution review of `docs/archive/PIPELINE_REVIEW_2026-07-1
 ---
 
 ## 🟠 Tier 2 — functional gaps, close before P6
-
-### T41. Speaker over-merge: the extreme tail survives threshold calibration (found 2026-07-26)
-
-- **✅ Re-measured 2026-07-29 against the Phase C (0.80) state — tail confirmed structural, not
-  threshold-driven. Full detail in `DECISIONS.md` 2026-07-29 "T41 re-measurement..."; summary:**
-  group-level FAR at 0.80 measured at **0.01%** (was 0.99% @ 0.688, ~99× drop), yet the extreme
-  tail barely moved: speakers >100 recordings 123→**120** (marginal improvement), speakers >500
-  recordings 22→**26** (slightly worse), max recordings under one `speaker_id` 2,189→**2,177**
-  (flat). A 99× FAR reduction that doesn't dent the tail rules out "raise the threshold more" as
-  a fix outright — only the structural candidate fixes below remain viable. The per-program
-  intruder-gap proxy this entry originally used is now unusable (`segments.program` coverage
-  decayed to 41%; among the >400-recording cohort only 2/33 speakers even have 2 distinct
-  non-null program values) and should not be revived without a better grouping key. No ground
-  truth listening pass done yet — `spk_000658` (2,177 recordings, current largest) is the best
-  first spot-check candidate. **`spk_000174` / `spk_000589` / `spk_000007` / `spk_001013` /
-  `spk_000377` etc. below are STALE ids from before both A6 and Phase C reassigned everything —
-  do not act on those specific ids.**
-- **⚠️ Update 2026-07-26 (measured — this entry as originally written overstates the problem
-  by roughly 4×; read this before acting on anything below).** A live-catalog audit of all 25
-  speakers with >400 recordings splits the "tail" into three unrelated populations:
-  1. **3 clusters are not clustering errors at all** — `spk_015854` / `spk_016219` /
-     `spk_000634` are correctly-clustered *repeated advertisements and station idents*
-     (SBS NBN sponsor read, SBS Facebook/podcast-app ident). It really is one recorded voice
-     replayed across hundreds of episodes; the clustering did its job. Split out as **[[T43]]**,
-     which is where the fix belongs.
-  2. **~17 are plausibly genuine prolific hosts** — youtube/rthk anchors spanning 2–5
-     programs, 8–34 segments per recording, intruder gap ≤ 0.14 (`spk_000164`: 1,002
-     recordings but only 4 programs, gap 0.029). A news anchor across 1,000 clips of 4
-     programmes is what real data looks like. No evidence of over-merge.
-  3. **5 show the actual intruder signature** (per-program mean `centroid_cosine` gap > 0.15):
-     `spk_000174` 0.284 · `spk_000589` 0.280 · `spk_000007` 0.210 · `spk_001013` 0.187 ·
-     `spk_000377` 0.161. **This — 5 speakers, not 22 — is the real scope of T41.**
-- **Retract the "max distinct programs 667 → 694" metric.** It is measuring `spk_015854`, the
-  SBS station-ident cluster from population 1, and it is contaminated: SBS's `raw_files.program`
-  mixes the programme name with the per-episode title (the same cluster shows both
-  `SBS Cantonese 廣東話節目` and `打破教學四面牆廖sir遊學團…`), so "694 programs" is a field
-  artifact, not speaker degradation. Do not chase this number.
-- **Revised recommendation**: keep candidate fix **#2** (targeted stricter re-cluster of the
-  5 clusters with intruder gap > 0.15) and **drop #3 and #4 outright** — a genuinely global
-  Stage 2 (170GB vs 166GB available) and a `complete`-linkage switch requiring a full
-  recalibration are very large prices for a 5-speaker problem.
-- **Not verified**: population 2 has **no ground truth**. The intruder-gap proxy shares an
-  embedding space with the clustering itself, so it cannot detect an error the embeddings
-  themselves make. Listening to 3 clips each from `spk_000164` / `spk_001077` is the only
-  real check, ~10 minutes.
-
-- **What** (original entry, retained): T40 fixed the *bulk* of cross-recording over-merge (speakers containing an entire
-  sub-program below the same-speaker bar: 68 → 2). It did **not** fix the tail. After T40,
-  **22 `speaker_id`s still span more than 500 distinct recordings, the largest covering
-  2,189**; max distinct programs under one `speaker_id` actually rose slightly, 667 → 694.
-- **Why a threshold can't fix it**: this is average-linkage **chaining**, a different
-  mechanism from the operating point. Stage 2 ran at a measured FAR of 0.99% @ 0.688; **now
-  confirmed empirically** (2026-07-29 re-measurement, `DECISIONS.md` same date) — Phase C's
-  0.80 threshold measures FAR 0.01% (a ~99× drop) and the tail still didn't shrink (>500
-  recordings 22→26). Raising the threshold further has no more room to plausibly help; it is
-  ruled out, not just "would cost FRR". The `STAGE2_MAX_GROUPS_EXACT` fallback's two-level
-  (per-source → cross-source) rollup is the remaining structural suspect on top of chaining
-  itself.
-- **Candidate fixes** (structural, pick after measuring — threshold-based options now ruled
-  out by the 2026-07-29 re-measurement, not yet decided among the rest):
-  1. A cluster-size / recording-count cap that re-splits any cluster past it (cheap, blunt).
-  2. A second pass that re-clusters over-large clusters at a stricter local threshold
-     (targeted; only touches the tail).
-  3. Genuinely global Stage 2 instead of per-source-then-link — needs the memory problem
-     solved first (100,028 groups × float64 ≈ 170GB vs 166GB available; see
-     `STAGE2_MAX_GROUPS_EXACT`).
-  4. Switch linkage from `average` to something chaining-resistant (`complete`), then
-     re-derive the operating point — the current constant would not transfer.
-- **How to measure**: `pipeline/tools/speaker_calibration_probe.py` for the operating point;
-  the tail metrics above are plain catalog queries (recordings-per-speaker via
-  `segments.recording_key`). The original per-program `centroid_cosine` gap proxy
-  (`segments.program`) is retired as of 2026-07-29 — coverage decayed to 41% and no longer
-  discriminates; a per-`recording_key` mean-cosine gap was measured as a same-day substitute
-  but is not calibrated against the old ">0.15" cut point (see `DECISIONS.md` 2026-07-29).
-- **Impact if left**: bounded. canto-tts applies its own ECAPA cos ≥ 0.70 gate when building
-  pairs, so an over-merged `speaker_id` costs them candidate-pool purity rather than poisoning
-  training directly (`docs/REF_AUDIO_SPEAKER_ID_HANDOFF.md` §6). Not a blocker; a real defect.
-- **Depends on**: nothing. Full context in `DECISIONS.md` 2026-07-26 (T40).
 
 (T42 done 2026-07-29, see Done section — Speaker ID v2 Phase A ran the "run diarization over
 the untagged recordings so they take path 1a instead" option this entry called expensive but
@@ -407,6 +389,40 @@ the prior 2026-07-17 update; see Done section for what actually landed and when.
 ## Done
 
 > Entries dated 2026-07-16 and earlier rotated out to `DECISIONS.md` (2026-07-19 cleanup pass) to keep this file to the recent working window — same rotation `PROGRESS.md` uses. Full history is in `DECISIONS.md`, chronological, nothing lost.
+
+### T41. Speaker over-merge: the extreme tail survives threshold calibration — closed 2026-07-30 (tail confirmed genuine, not a bug)
+
+- **Full write-up**: `DECISIONS.md` 2026-07-26 (T40, original T41 finding) through 2026-07-30
+  (six dated 2026-07-30 entries: re-measurement against Phase C, first listening round on
+  `spk_000658`, second round + T45 discovery via `spk_026287`, tail metric re-scoped to
+  manifest-eligible segments, and rounds 3-6 of listening checks).
+- **What it looked like at first**: after T40 fixed the bulk of cross-recording over-merge,
+  a residual tail remained — speaker_ids spanning an implausible number of distinct
+  recordings (up to 2,189 raw-segment-scope). Raising Stage 2's merge threshold (Phase C,
+  0.688→0.80) cut the measured pairwise FAR by ~99× (0.99%→0.01%) but didn't shrink the tail
+  at all — ruling out further threshold tuning as a fix and leaving 4 structural candidates
+  on the table (cluster-size cap, targeted re-split, genuinely global Stage 2, complete
+  linkage).
+- **What it turned out to be**: the raw-segment recording-count metric was measuring the
+  wrong population — it counted every segment under a speaker_id regardless of whether
+  `filters.pass`/`tiers.tier` would ever let it into the manifest. Re-scoped to
+  `manifest.py`'s actual eligibility conditions, the tail shrank from 33→22 speakers (>400
+  recordings) and the max from 2,177→842. All 22 speakers in the corrected cohort were
+  individually or pattern-confirmed by ear (owner listened) to be genuine prolific hosts —
+  TVB `無綫新聞` anchors and SBS Cantonese news presenters correctly linked across hundreds of
+  real episodes, not clustering chaining.
+- **One real intruder found, already fixed as a side effect**: `spk_026287` (raw-segment
+  scope, dropped out once corrected) turned out to be mostly a correctly-clustered repeated
+  English NBN ad-read (T43-style, ~5,966/5,968 segments already filtered out) plus 2
+  genuinely misattributed segments — confirmed a different speaker from the ad-reader via
+  listening. Those 2 segments (`centroid_cosine` 0.048/0.195) were independently caught and
+  excluded by [[T45]]'s `centroid_cosine < 0.20` quarantine — no separate fix needed.
+- **Verdict**: no structural fix implemented or needed. The 4 candidate fixes are shelved,
+  not because they're wrong in principle but because this session found no evidence of the
+  problem they'd be solving, once measured correctly.
+- **Depends on**: [[T40]] (fixed the bulk, motivated this entry), [[T43]] (same
+  correctly-clustered-repeated-content pattern recognized in `spk_026287`), [[T45]] (fixed
+  the one real defect this investigation surfaced).
 
 ### T42. Stage 1b fragments untagged recordings — done 2026-07-29 (Speaker ID v2 Phase A)
 

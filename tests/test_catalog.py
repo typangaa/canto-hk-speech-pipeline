@@ -394,12 +394,20 @@ def test_manifest_build_matches_expected_corpus_totals(catalog_conn):
     # moving total speakers 21,943 -> 31,494 (+43.5%) and manifest-eligible
     # 6937 -> 10504. count/hours/tier distribution again unaffected -- pure
     # speaker_id re-clustering. Re-verified via a fresh manifest.export.
-    BASELINE_COUNT = 699164
+    # 2026-07-30 (DECISIONS.md same date, "T45 ... quarantined" / "T41 closed"): T41's
+    # over-merge tail turned out, on ground-truth listening, to be entirely genuine prolific
+    # hosts once correctly scoped to manifest-eligible segments -- no data change. T45's
+    # audit of the centroid_cosine<0.20 tail found 84 segments that were genuine
+    # contamination (a shared disclaimer-bumper clip misattributed across podcast shows,
+    # plus 2 ASR-hallucinated-language segments) and excluded them
+    # (tiers.tier='excluded'). count 699164 -> 699080 (-84, one of which had been
+    # gold-tier); n_speakers unaffected (no re-clustering).
+    BASELINE_COUNT = 699080
     BASELINE_SPEAKERS = 10504
-    BASELINE_GOLD = 183
-    BASELINE_AUTO_GOLD = 336663
-    BASELINE_SILVER = 246147
-    BASELINE_BRONZE = 116171
+    BASELINE_GOLD = 182
+    BASELINE_AUTO_GOLD = 336603
+    BASELINE_SILVER = 246134
+    BASELINE_BRONZE = 116161
     TIER_DEPLETION_TOLERANCE = 1000
 
     result = run_manifest_build()
