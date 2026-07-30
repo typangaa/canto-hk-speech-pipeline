@@ -19,6 +19,7 @@ better than a table here would.
 | Why something is the way it is (all project history) | `DECISIONS.md` |
 | Failure modes from prior attempts, in depth | `docs/KNOWN_ISSUES.md` |
 | Open work, tiered 🔴→🟢 | `pending_task.md` |
+| Completed work, with dates/refs | `done_task.md` |
 | Last session's state | `PROGRESS.md` (gitignored) |
 | Milestone status · concurrency design · labels · thresholds · manifest fields | `docs/` — `REARCHITECTURE_IMPLEMENTATION_PLAN.md` §8 · `ORCHESTRATOR_PLAN.md` · `LABEL_FRAMEWORK_SPEC.md` · `QUALITY_SPEC.md` · `MANIFEST_SCHEMA.md` |
 | Data paths (SSOT) | `config/storage_layout.yaml` — not the repo-local `data/` |
@@ -33,10 +34,10 @@ that writes segments, `nvidia-smi` before a GPU node, `pipe catalog verify` befo
 anything that touches the catalog broadly.
 
 Update `PROGRESS.md` at the end of each session (stage · completed · stats · next · blockers).
-When a `pending_task.md` item completes, **move it to that file's Done section** with date and
-commit in the same session — it is the record of fixed-vs-open, so don't just delete the entry.
-Once Done holds more than ~2 weeks, relocate the older entries verbatim into a new dated
-`DECISIONS.md` section.
+When a `pending_task.md` item completes, **move it to `done_task.md`** with date and commit in
+the same session — it is the record of fixed-vs-open, so don't just delete the entry. Once
+`done_task.md` holds more than ~2 weeks of entries, relocate the older ones verbatim into a new
+dated `DECISIONS.md` section.
 
 For delegated subtasks, prefer `weir -c ~/.config/weir/weir.toml chat agy-gemini "<prompt>"`
 (online search) or `agy-sonnet` (coding). Reports may land in
