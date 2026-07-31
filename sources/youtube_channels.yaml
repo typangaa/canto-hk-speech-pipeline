@@ -2879,11 +2879,11 @@
   language: "yue"
   domain: "drama"
   style: "expressive"
-  priority: "medium"
+  priority: "high"
   estimated_hours: 600
   max_age_days: 3650
-  status: "evaluate"
-  notes: "FOUND 2026-07-08. Officially licensed classic HK movies (Mei Ah/TVB). Highly conversational comedies/dramas, check for BGM/action sound effects."
+  status: "active"
+  notes: "ACTIVATED 2026-07-30. Officially licensed classic HK movies (Mei Ah/TVB). Highly conversational comedies/dramas, check for BGM/action sound effects."
 
 - name: "美亞影院 Cinema Mei Ah"
   url: "https://www.youtube.com/@CinemaMeiAh"
@@ -3607,6 +3607,304 @@
     UNVERIFIED URL — research 2026-07-29. Archive of vintage HK radio dramas.
     400+ videos, broadcast-standard vintage HK Cantonese. Note: handle may include
     Buddhist content; filter before bulk download. Verify URL.
+
+
+# ──────────────────────────────────────────────
+# Diversified Sources: Educational/Medical/Legal/Culture/Children/Elderly (added 2026-07-30)
+# ──────────────────────────────────────────────
+
+- name: "CUHK Channel (香港中文大學)"
+  url: "https://www.youtube.com/@CUHKchannel"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "edu"
+  style: "formal"
+  priority: "high"
+  estimated_hours: 150
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-30. Official channel of CUHK. Contains Cantonese
+    academic lectures (#CUHKLecture), public forums, and student/alumni talks in formal/academic HK Cantonese.
+
+- name: "HKUMed (香港大學李嘉誠醫學院)"
+  url: "https://www.youtube.com/@HKUMedFac"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "medical"
+  style: "formal"
+  priority: "high"
+  estimated_hours: 80
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-30. Official channel of HKU Medicine. Public medical talks,
+    community health series, and admissions lectures in standard HK medical/technical Cantonese.
+
+- name: "Hospital Authority 醫院管理局"
+  url: "https://www.youtube.com/@HospitalAuthorityHK"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "medical"
+  style: "interview"
+  priority: "high"
+  estimated_hours: 100
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-30. Official HK Hospital Authority channel. Doctor & nurse interviews,
+    public health advice, and clinical guidance in native HK Cantonese.
+
+- name: "法識學堂 (Smart Legal HK)"
+  url: "https://www.youtube.com/@smartlegalhk2247"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "legal"
+  style: "narration"
+  priority: "high"
+  estimated_hours: 50
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-30. Hosted by practicing HK solicitor. Explains HK legal rights,
+    contract law, and case analysis in authentic HK legal and conversational Cantonese.
+
+- name: "Finance730"
+  url: "https://www.youtube.com/@Finance730hk"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "finance"
+  style: "talk"
+  priority: "high"
+  estimated_hours: 200
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-30. Hong Kong financial platform with talk shows and market commentary
+    in HK financial Cantonese register.
+
+- name: "Alfred Chan"
+  url: "https://www.youtube.com/@AlfredChan"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "vlog"
+  style: "casual"
+  priority: "high"
+  estimated_hours: 150
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-30. Leading HK food reviewer exploring local eateries speaking unscripted,
+    highly colloquial HK Cantonese.
+
+- name: "職人吹水 (Sing Sing Kitchen)"
+  url: "https://www.youtube.com/@singsingkitchen"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "cooking"
+  style: "talk"
+  priority: "high"
+  estimated_hours: 250
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-30. Hosted by veteran HK chef Master Sing, discussing catering trade stories
+    and cooking in authentic HK catering/street Cantonese.
+
+- name: "We Toast HK 港識多史"
+  url: "https://www.youtube.com/@WeToastHK"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "culture"
+  style: "narration"
+  priority: "high"
+  estimated_hours: 60
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-30. HK local history, oral histories, urban heritage, and historical architecture.
+
+- name: "活現香港 (Walk in Hong Kong)"
+  url: "https://www.youtube.com/@walkinfohk"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "culture"
+  style: "casual"
+  priority: "medium"
+  estimated_hours: 40
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-30. Neighborhood walking tours, architectural heritage breakdowns, and street culture.
+
+- name: "藍天故事 Blue Sky Story"
+  url: "https://www.youtube.com/@blueskystory2020"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "children"
+  style: "narration"
+  priority: "high"
+  estimated_hours: 50
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-30. Picture book narration and storybook reading in clear, expressive HK Cantonese child-directed register.
+
+- name: "Storybear"
+  url: "https://www.youtube.com/@storybearbear"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "children"
+  style: "narration"
+  priority: "high"
+  estimated_hours: 40
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-30. Early childhood educator narrating children's picture books in gentle HK Cantonese.
+
+- name: "香港耆康老人福利會 SAGE"
+  url: "https://www.youtube.com/@hksage1977"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "elderly"
+  style: "interview"
+  priority: "high"
+  estimated_hours: 80
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-30. Senior citizen interviews and elderly life documentaries in authentic HK elderly speech register.
+
+- name: "香港公共圖書館 Hong Kong Public Libraries"
+  url: "https://www.youtube.com/@hkplgovhk"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "culture"
+  style: "lecture"
+  priority: "high"
+  estimated_hours: 120
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-30. Official HK Public Libraries channel archiving local oral history talks and lectures with veteran HK artisans and senior citizens.
+
+
+# ──────────────────────────────────────────────
+# Hong Kong Movies & TV Dramas (added 2026-07-30)
+# ──────────────────────────────────────────────
+
+- name: "Fortune Star Media Limited (幸星影業)"
+  url: "https://www.youtube.com/@fortunestarmedia"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "drama"
+  style: "expressive"
+  priority: "high"
+  estimated_hours: 500
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-30. Official studio library channel for Fortune Star Media.
+    Holds rights to classic Hong Kong film library (Bruce Lee, Jackie Chan, Chow Yun-fat classics).
+
+- name: "Shaw Brothers Cinema (邵氏兄弟)"
+  url: "https://www.youtube.com/@ShawBrosCinema"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "drama"
+  style: "expressive"
+  priority: "high"
+  estimated_hours: 400
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-30. Official Shaw Brothers channel featuring full classic martial arts & cinema titles.
+
+- name: "粵語長片台 (Cantonese Classic Film Channel)"
+  url: "https://www.youtube.com/@cantonesefilm_classic"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "drama"
+  style: "expressive"
+  priority: "high"
+  estimated_hours: 800
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-30. Classic 1950s-1970s HK Cantonese black-and-white and early color cinema archive.
+
+- name: "TVB Best Drama 熱播劇場"
+  url: "https://www.youtube.com/@TVBBestDramaChannel"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "drama"
+  style: "expressive"
+  priority: "high"
+  estimated_hours: 1000
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-30. Primary official TVB YouTube channel broadcasting full drama series in original Cantonese.
+
+- name: "香港•卡式 (HK Classic by TVB)"
+  url: "https://www.youtube.com/@hk_classic"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "drama"
+  style: "expressive"
+  priority: "high"
+  estimated_hours: 600
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-30. Official TVB archive channel specifically broadcasting nostalgic TV series and classic broadcasts.
+
+- name: "亞視精選 Drama Asia (ATV Classic Dramas)"
+  url: "https://www.youtube.com/@drama_asia"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "drama"
+  style: "expressive"
+  priority: "high"
+  estimated_hours: 800
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-30. Official ATV classic Cantonese TV dramas (My Date with a Vampire, Fist of Fury, etc.).
+
+- name: "HKTVNetwork (香港電視網絡)"
+  url: "https://www.youtube.com/@HKTVNetwork"
+  type: "channel"
+  source: "youtube"
+  language: "yue"
+  domain: "drama"
+  style: "expressive"
+  priority: "high"
+  estimated_hours: 200
+  max_age_days: 0
+  status: "evaluate"
+  notes: >
+    UNVERIFIED URL — research 2026-07-30. Official HKTV YouTube channel featuring original drama series (The Election, The Menu).
 
 # ──────────────────────────────────────────────
 # Download Configuration
