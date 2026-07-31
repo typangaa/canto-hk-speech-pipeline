@@ -574,7 +574,8 @@ async def _run_many_adapt_pregate_snr(args: argparse.Namespace, conn) -> dict:
     from pipeline.nodes.segment import run_pregate_snr
     return await run_pregate_snr(
         conn=conn, min_snr=args.min_snr, min_dnsmos=args.min_dnsmos,
-        n_threads=args.threads, batch_size=args.batch, limit=args.limit,
+        n_threads=args.threads, dnsmos_threads=args.dnsmos_threads,
+        batch_size=args.batch, limit=args.limit,
     )
 
 
@@ -752,6 +753,7 @@ def cmd_run_pregate_snr(args: argparse.Namespace) -> int:
         min_snr=args.min_snr,
         min_dnsmos=args.min_dnsmos,
         n_threads=args.threads,
+        dnsmos_threads=args.dnsmos_threads,
         batch_size=args.batch,
         limit=args.limit,
     ))
@@ -1166,6 +1168,83 @@ def main() -> int:
     p_chain_stream.add_argument("--downstream-args", action="append", default=[], help="'node=quoted argv' pairs, repeatable")
     p_chain_stream.add_argument("--poll-interval", type=float, default=300)
     p_chain_stream.set_defaults(func=cmd_chain_stream)
+    p_chain_colive = chain_sub.add_parser(
+        "colive",
+        help="T14 lever 4 v2: in-process producer/consumer overlap via run-many's "
+             "shared-connection model (pipeline/tools/colive_runner.py) -- supersedes "
+             "'chain stream', which is architecturally broken by DuckDB's cross-process "
+             "single-writer lock (live-validated 2026-07-30, see pending_task.md T14)",
+    )
+    p_chain_colive.add_argument("--upstream", required=True, help="the long-running node, e.g. segment.vad_cut")
+    p_chain_colive.add_argument("--upstream-args", default=None, help="quoted extra argv for the upstream node, e.g. '--threads 32'")
+    p_chain_colive.add_argument("--downstream", action="append", required=True, help="downstream node to drain on each poll; repeat for multiple (run together via asyncio.gather, same conn)")
+    p_chain_colive.add_argument("--downstream-args", action="append", default=[], help="'node=quoted argv' pairs, repeatable")
+    p_chain_colive.add_argument("--poll-interval", type=float, default=300)
+
+    def cmd_chain_colive(args: argparse.Namespace) -> int:
+        import asyncio
+        import logging
+        import shlex
+        from datetime import datetime, timezone
+
+        from pipeline.catalog.catalog import connect
+        from pipeline.config import LOGS_DIR
+        from pipeline.tools.colive_runner import run_colive
+
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+        for node in [args.upstream, *args.downstream]:
+            if node not in RUN_MANY_ADAPTERS:
+                print(f"chain colive: node '{node}' not yet supported for concurrent "
+                      f"execution (supported: {sorted(RUN_MANY_ADAPTERS)})")
+                return 1
+            if node not in run_sub.choices:
+                print(f"chain colive: unknown node '{node}'")
+                return 1
+
+        downstream_args_raw: dict[str, list[str]] = {}
+        for pair in args.downstream_args:
+            node, _, raw = pair.partition("=")
+            downstream_args_raw[node] = shlex.split(raw)
+
+        upstream_argv = shlex.split(args.upstream_args) if args.upstream_args else []
+        upstream_ns = run_sub.choices[args.upstream].parse_args(upstream_argv)
+        downstream_specs = [
+            (node, run_sub.choices[node].parse_args(downstream_args_raw.get(node, [])))
+            for node in args.downstream
+        ]
+
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        log_path = LOGS_DIR / f"chain_colive_{stamp}.log"
+
+        async def _run():
+            conn = connect()
+            try:
+                upstream_coro = RUN_MANY_ADAPTERS[args.upstream](upstream_ns, conn.cursor())
+
+                async def _downstream_pass():
+                    coros = [
+                        RUN_MANY_ADAPTERS[name](ns, conn.cursor())
+                        for name, ns in downstream_specs
+                    ]
+                    return await asyncio.gather(*coros)
+
+                return await run_colive(
+                    upstream_coro=upstream_coro,
+                    downstream_coro_factory=_downstream_pass,
+                    poll_interval_s=args.poll_interval,
+                    log_path=log_path,
+                )
+            finally:
+                conn.close()
+
+        result = asyncio.run(_run())
+        print(f"\nColive done: upstream={result['upstream_result']}, "
+              f"{len(result['polls'])} poll(s), final={result['final_drain']}")
+        print(f"Log: {log_path}")
+        return 0
+
+    p_chain_colive.set_defaults(func=cmd_chain_colive)
 
     p_calibrate = sub.add_parser("calibrate", help="Human text-verification calibration (see calibrate.sample DAG node for queuing)")
     calibrate_sub = p_calibrate.add_subparsers(dest="calibrate_command", required=True)
@@ -1290,6 +1369,10 @@ def main() -> int:
     p_run_pregate.add_argument("--min-snr", type=float, default=25.0)
     p_run_pregate.add_argument("--min-dnsmos", type=float, default=3.0, help="set 0 to skip DNSMOS")
     p_run_pregate.add_argument("--threads", type=int, default=None, help="thread-pool size (default: min(16, 2*ncpu))")
+    p_run_pregate.add_argument("--dnsmos-threads", type=int, default=4,
+                                help="onnxruntime intra_op_num_threads cap for the shared DNSMOS session "
+                                     "(default: 4 -- keeps the session from grabbing all CPU cores per call, "
+                                     "see pending_task.md T14 colive CPU-oversubscription entry)")
     p_run_pregate.add_argument("--batch", type=int, default=500)
     p_run_pregate.add_argument("--limit", type=int, default=None)
     p_run_pregate.set_defaults(func=cmd_run_pregate_snr)

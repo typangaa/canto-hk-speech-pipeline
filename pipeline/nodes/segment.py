@@ -1226,6 +1226,18 @@ async def run_segment_vad_cut(
     t0 = time.time()
     n_threads_actual = n_threads or min(16, (os.cpu_count() or 4) * 2)
 
+    # Cap torch's intra-op thread pool to 1 before any worker thread runs a
+    # VAD forward pass. Silero VAD's own README/tests/examples all call this
+    # explicitly for multi-threaded batch inference; torch.hub.load's
+    # "silero_vad" entrypoint does NOT set it automatically (only the newer
+    # load_silero_vad() package function does, via a different import path).
+    # Without this, torch.get_num_threads() defaults to os.cpu_count() and
+    # every worker thread's forward pass contends for the same global
+    # intra-op pool -- the same oversubscription pattern pregate.snr's
+    # uncapped DNSMOS session had (see pending_task.md T14), just via torch's
+    # global pool instead of N independent onnxruntime sessions.
+    torch.set_num_threads(1)
+
     # Pre-load Silero VAD model on the main thread before spawning threads
     # (torch.hub.load is not thread-safe on first call).
     _get_vad_model()
@@ -1291,7 +1303,11 @@ async def run_segment_vad_cut(
         for fut in futures:
             raw_id = futures[fut]
             try:
-                result = fut.result()
+                # await, not fut.result() -- a blocking call here would monopolize
+                # the event loop for the whole batch, starving any other coroutine
+                # sharing it (e.g. a `pipe chain colive` downstream poll). See
+                # pipeline/tools/colive_runner.py's module docstring.
+                result = await asyncio.wrap_future(fut)
             except Exception as exc:
                 log.error(f"segment.vad_cut: unexpected exception for {raw_id}: {exc}")
                 upsert_rows(conn, "raw_segments", [{
@@ -1428,6 +1444,7 @@ def _pregate_one(
     audio_path: str,
     min_snr: float,
     min_dnsmos: float,
+    dnsmos_instance=None,
 ) -> dict:
     """Compute SNR + DNSMOS for one segment.  Runs in a thread-pool worker.
 
@@ -1435,8 +1452,12 @@ def _pregate_one(
     loop verbatim:
       1. Read WAV, compute SNR with compute_pregate_snr().
       2. If SNR < threshold: fail('snr'), skip DNSMOS.
-      3. Else if min_dnsmos > 0: compute DNSMOS via speechmos.dnsmos.run()
-         (NOT filter.py's capped-ORT-session trick — see design decision (d)).
+      3. Else if min_dnsmos > 0: compute DNSMOS via dnsmos_instance if given
+         (a pre-built, thread-safe, capped-intra_op_num_threads instance from
+         filter.py's _build_capped_dnsmos() — see run_pregate_snr()'s
+         docstring), else falls back to speechmos.dnsmos.run()'s uncapped
+         module-global singleton (only exercised when a caller doesn't build
+         one, e.g. a direct unit-test call to this function).
       4. On any exception: fail-open (pass=True, both metrics=None) — matches
          03b's own exception handler which lets errors through rather than
          blocking the pipeline on a corrupt-file edge case.
@@ -1457,12 +1478,13 @@ def _pregate_one(
         if snr < min_snr:
             reason = "snr"
         elif min_dnsmos > 0:
-            # DNSMOS via speechmos.dnsmos.run() — simple, exactly like 03b.
-            # This is a fast early-reject pass; no need for the capped-ORT-session
-            # trick that filter.acoustic uses for authoritative scoring.
+            # DNSMOS scoring, exactly like 03b's numerics. The session used
+            # to score it is capped (see run_pregate_snr()) so this thread
+            # doesn't fight every other worker thread for onnxruntime's
+            # default all-CPU-cores intra-op pool -- found 2026-07-30, see
+            # pending_task.md's T14 colive CPU-oversubscription entry.
             import torch
             import torchaudio
-            from speechmos import dnsmos as _dnsmos_mod
 
             t = torch.from_numpy(wav48).float().unsqueeze(0)
             resampler = torchaudio.transforms.Resample(sr, 16000)
@@ -1471,13 +1493,17 @@ def _pregate_one(
             # [-1, 1] (Gibbs phenomenon) on audio whose peaks already sit at
             # full scale — found 2026-07-05 running this at production scale
             # for the first time (409/11266 segments hit it, all from
-            # already-clipped source audio). speechmos.dnsmos.run() validates
-            # its input range strictly and raises on the tiniest overshoot;
-            # clamping here is standard practice and doesn't materially
-            # change the perceptual score.
+            # already-clipped source audio). DNSMOS validates its input range
+            # strictly and raises on the tiniest overshoot; clamping here is
+            # standard practice and doesn't materially change the perceptual
+            # score.
             wav16 = np.clip(wav16, -1.0, 1.0)
 
-            result = _dnsmos_mod.run(wav16, sr=16000)
+            if dnsmos_instance is not None:
+                result = dnsmos_instance(wav16, 16000, False)
+            else:
+                from speechmos import dnsmos as _dnsmos_mod
+                result = _dnsmos_mod.run(wav16, sr=16000)
             dns_score = round(float(result["ovrl_mos"]), 3)
             if dns_score < min_dnsmos:
                 reason = "dnsmos"
@@ -1511,16 +1537,24 @@ async def run_pregate_snr(
     min_snr: float = DEFAULT_MIN_SNR,
     min_dnsmos: float = DEFAULT_MIN_DNSMOS,
     n_threads: int | None = None,
+    dnsmos_threads: int = 4,
     batch_size: int = 500,
     limit: int | None = None,
 ) -> dict:
     """Supervisor coroutine for the pregate.snr DAG node.
 
     Runs in-supervisor with a ThreadPoolExecutor — same architecture as
-    segment.vad_cut.  SNR computation is CPU-bound-ish but fast; DNSMOS via
-    speechmos.dnsmos.run() is fast on CPU for short clips and does not require
-    the subprocess / capped-ORT-session machinery that filter.acoustic uses for
-    the authoritative gate.
+    segment.vad_cut.  SNR computation is CPU-bound-ish but fast; DNSMOS scoring
+    uses ONE shared onnxruntime session, built once via filter.py's
+    _build_capped_dnsmos(dnsmos_threads) before any worker thread starts (not
+    the subprocess machinery filter.acoustic uses for the authoritative gate —
+    just its SessionOptions.intra_op_num_threads cap). onnxruntime sessions are
+    documented thread-safe for concurrent Run() calls, so every worker thread
+    shares this one capped session rather than each racing to instantiate
+    speechmos.dnsmos.run()'s uncapped module-global singleton (which defaults
+    intra_op_num_threads to ALL cpu cores PER session and was silently
+    starving every other node sharing the process/CPU -- see pending_task.md's
+    T14 colive CPU-oversubscription entry, 2026-07-30).
 
     For each discovered segment, calls _pregate_one() in a thread and writes
     one ``pregate`` row.  On any read/compute error, writes a fail-open row
@@ -1546,6 +1580,12 @@ async def run_pregate_snr(
     t0 = time.time()
     n_threads_actual = n_threads or min(16, (os.cpu_count() or 4) * 2)
 
+    dnsmos_instance = None
+    if min_dnsmos > 0:
+        from pipeline.nodes.filter import _build_capped_dnsmos
+        log.info(f"pregate.snr: building capped DNSMOS session (intra_op_num_threads={dnsmos_threads})")
+        dnsmos_instance = _build_capped_dnsmos(dnsmos_threads)
+
     processed = 0
     passed = 0
     failed_snr = 0
@@ -1554,11 +1594,15 @@ async def run_pregate_snr(
 
     def _task(row: tuple) -> dict:
         seg_id, audio_path = row
-        return _pregate_one(seg_id, audio_path, min_snr, min_dnsmos)
+        return _pregate_one(seg_id, audio_path, min_snr, min_dnsmos, dnsmos_instance)
 
     with ThreadPoolExecutor(max_workers=n_threads_actual) as pool:
+        loop = asyncio.get_running_loop()
         for batch in _batches(rows, batch_size):
-            out_rows = list(pool.map(_task, batch))
+            # gather over run_in_executor, not pool.map() -- pool.map() blocks the
+            # event loop for the whole batch, same monopolization issue as
+            # segment.vad_cut above. Order-preserving, same as pool.map().
+            out_rows = await asyncio.gather(*(loop.run_in_executor(pool, _task, row) for row in batch))
             upsert_rows(conn, "pregate", out_rows, ["id"])
             ok_ids = [r["id"] for r in out_rows if r["pass"]]
             err_ids = [r["id"] for r in out_rows if not r["pass"]]
