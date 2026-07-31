@@ -799,6 +799,22 @@ principled)
   `filter.acoustic`'s own finding that ~8 workers/GPU was its practical ceiling before
   dispatch-loop overhead dominated, not yet re-verified for this node's lighter per-item cost)
   against the real remaining backlog, and record the actual clean rate here.
+  **Update, same session — clean number measured**: owner asked "why not switch now" instead
+  of waiting; agreed (correctness already verified at N=1500, GPU headroom was free, kill+resume
+  is lossless) and did it. Killed the CPU job cleanly at 265,000/1,652,365 (PID 610339,
+  `SIGTERM`, anti-join resume — no work lost) and launched `pipe run pregate.snr --gpu 0,1
+  --gpu-workers 8 --dnsmos-threads 4` (PID 716923) against the remaining 1,384,865-row backlog.
+  All 8 GPU workers (4/GPU) came up in ~8s. **Clean throughput, no CPU contention this time**:
+  5,000 rows → 77.3/s, 10,000 → 87.2/s, 15,000 → 90.4/s, 20,000 → 92.0/s — converging around
+  **~90-92/s**, i.e. **~6.3-6.4×** the earlier clean CPU solo baseline (14.3/s @ `--threads
+  16`) — right in line with `filter.acoustic`'s own ~5.5× T17 result, actually a bit better.
+  This supersedes the contention-inflated 6.65× and the conservative ~3.4× estimate above as
+  the real number — remaining backlog ETA at ~90/s is **~4.3h** (vs. the original ~28.9h
+  CPU-only estimate at the point of switching). Log: `metadata/logs/pregate_gpu_backlog_
+  20260731.log`. Work committed this session in `548b37a` (prefetch port + GPU port together,
+  `.claude/skills/corpus-pipeline/SKILL.md` and the untracked `PIPELINE_ARCHITECTURE.md`
+  deliberately left uncommitted — unrelated pre-existing edits from earlier work, not reviewed
+  this session).
 
 ---
 
