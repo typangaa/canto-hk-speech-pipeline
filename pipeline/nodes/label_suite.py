@@ -117,12 +117,21 @@ async def run_label_suite(
     gpu_policy: str = "cap",
     batch_size: int = 16,
     mem_fraction: float | None = 0.15,
+    io_workers: int = 6,
+    prefetch: int = 2,
     limit: int | None = None,
 ) -> dict:
     """conn: optional pre-opened DuckDB connection (or cursor) — pass one when
     running alongside other nodes under `pipe run-many` (see filter.py's
     run_filter_acoustic docstring for the rationale). Defaults to a fresh
-    self-managed connect() for standalone `pipe run label.suite` usage."""
+    self-managed connect() for standalone `pipe run label.suite` usage.
+
+    prefetch (2026-07-31, ported from asr.transcribe/align.chars 2026-07-14/21):
+    number of tasks kept in flight per worker so the worker's decode stage
+    (ThreadPoolExecutor prep()) overlaps the GPU forward of the previous task —
+    see worker_main()'s docstring. The device pool is acquired around the SEND
+    only (dispatch gating); in-flight tasks are never preempted. 1 restores the
+    old strictly-sequential behaviour."""
     from pipeline.catalog.catalog import connect, upsert_rows
     from pipeline.orchestrator.journal import new_run_id, record_batch
     from pipeline.orchestrator.pools import PoolRegistry
@@ -149,6 +158,7 @@ async def run_label_suite(
         cmd = [sys.executable, "-m", "pipeline.nodes.label_suite", "--device", dev]
         if mem_fraction is not None and dev.startswith("cuda"):
             cmd += ["--mem-fraction", str(mem_fraction)]
+        cmd += ["--io-workers", str(io_workers)]
         handle = await spawn_worker(cmd)
         await handle.wait_ready(timeout=180.0)  # 3 models to load — longer than label_music
         handles[pool_name] = handle
@@ -176,11 +186,24 @@ async def run_label_suite(
     async def worker_loop(pool_name: str, handle) -> None:
         nonlocal processed, errors
         pool = registry.get(pool_name)
-        while True:
+
+        # Double-buffered dispatch (2026-07-31, ported from asr.transcribe/
+        # align.chars): keep up to `prefetch` tasks in flight so the worker's
+        # decode stage (prep()) decodes task N+1 while its GPU forward_batch
+        # runs task N. The pool is acquired around the SEND only — foreign-GPU
+        # yield still gates new dispatches, in-flight tasks are never
+        # preempted. Results are matched by task_id (worker emits FIFO, but
+        # matching by id keeps a late straggler after a timeout from being
+        # attributed to the wrong batch).
+        inflight: dict[str, tuple[list[dict], dict]] = {}
+        seq = 0
+
+        async def dispatch_next() -> bool:
+            nonlocal seq
             try:
                 batch = queue.get_nowait()
             except asyncio.QueueEmpty:
-                return
+                return False
             meta = {r[0]: (r[1], r[3]) for r in batch}  # id -> (source, duration_sec)
             items = [
                 {
@@ -189,19 +212,36 @@ async def run_label_suite(
                 }
                 for r in batch
             ]
+            task_id = f"{pool_name}-{seq}"
+            seq += 1
             async with pool.acquire():
-                await handle.send_task(f"{pool_name}-{processed}", items)
-                try:
-                    result = await handle.read_message(timeout=300.0)
-                except Exception as e:
-                    log.error(f"{pool_name}: batch failed: {e}")
-                    errors += len(batch)
-                    queue.task_done()
-                    continue
+                await handle.send_task(task_id, items)
+            inflight[task_id] = (items, meta)
+            return True
+
+        while True:
+            while len(inflight) < max(1, prefetch) and await dispatch_next():
+                pass
+            if not inflight:
+                return
+            try:
+                result = await handle.read_message(timeout=300.0)
+            except Exception as e:
+                n_failed = sum(len(items) for items, _ in inflight.values())
+                log.error(f"{pool_name}: read failed with {len(inflight)} task(s) "
+                          f"in flight ({n_failed} segments): {e}")
+                errors += n_failed
+                inflight.clear()
+                continue
+            entry = inflight.pop(result.get("task_id"), None)
+            if entry is None:
+                log.warning(f"{pool_name}: result for unknown/expired task "
+                            f"{result.get('task_id')!r} — dropped")
+                continue
+            items, meta = entry
             if result["type"] == "error":
                 log.error(f"{pool_name}: worker error: {result['error']}")
-                errors += len(batch)
-                queue.task_done()
+                errors += len(items)
                 continue
 
             lang_rows, overlap_rows, music_rows = [], [], []
@@ -268,7 +308,6 @@ async def run_label_suite(
 
             processed += len(all_ids) + len(skipped)
             errors += len(skipped)
-            queue.task_done()
             if processed and processed % (batch_size * 20) < batch_size:
                 rate = processed / (time.time() - t0)
                 log.info(f"{processed}/{len(rows)} processed ({rate:.1f}/s), "
@@ -429,6 +468,27 @@ class SuiteWorker(GPUWorkerBase):
 # ---------------------------------------------------------------------------
 
 def worker_main() -> None:
+    """Worker-subprocess entrypoint — a 3-stage threaded pipeline (2026-07-31,
+    ported from asr.transcribe/align.chars, 2026-07-14/21).
+
+    Before this date the loop was strictly sequential per task: decode ALL
+    items in a batch, then run forward_batch (LID + PANNs + per-item OSD),
+    then read the next task — so the GPU idled during CPU decode and vice
+    versa. Standard producer-consumer fix (torch DataLoader prefetch / tf.data
+    prefetch pattern):
+
+        [stdin reader thread] -> raw_q -> [prep thread + IO pool] -> ready_q -> [main thread: GPU + emit]
+
+    Bounded queues (maxsize=2) give backpressure; the supervisor keeps up to
+    --prefetch tasks in flight (see run_label_suite) so the prep stage always
+    has a next task to decode while the GPU runs the current one. Only the
+    main thread writes to stdout, so result JSONL lines never interleave.
+    Results are emitted in task order (both queues are FIFO), but the
+    supervisor matches on task_id anyway.
+    """
+    import queue as queue_mod
+    import threading
+
     ap = argparse.ArgumentParser()
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--mem-fraction", type=float, default=None)
@@ -442,12 +502,16 @@ def worker_main() -> None:
     worker = SuiteWorker(args.device, mem_fraction=args.mem_fraction, fp16=args.fp16)
 
     def emit(msg: dict) -> None:
+        # Called from the main thread only (before the pipeline threads start,
+        # and then from the GPU loop) — single writer, no interleaving.
         sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
         sys.stdout.flush()
 
     emit({"type": "ready", "node": "label.suite", "pid": __import__("os").getpid(), "proto": 1})
 
     ex = ThreadPoolExecutor(max_workers=args.io_workers)
+    raw_q: queue_mod.Queue = queue_mod.Queue(maxsize=2)
+    ready_q: queue_mod.Queue = queue_mod.Queue(maxsize=2)
 
     def prep(it: dict) -> tuple[dict, dict | None]:
         srs = []
@@ -458,32 +522,62 @@ def worker_main() -> None:
         arrs = decode_multi(it["path"], srs) if srs else {}
         return it, arrs
 
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        msg = json.loads(line)
-        if msg["type"] == "shutdown":
-            break
-        if msg["type"] != "task":
-            continue
+    def reader_loop() -> None:
+        """stdin → raw_q. A None sentinel (on shutdown message or stdin EOF)
+        flows through both queues so each stage drains in-flight work before
+        exiting."""
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            msg = json.loads(line)
+            if msg["type"] == "shutdown":
+                break
+            if msg["type"] != "task":
+                continue
+            raw_q.put(msg)
+        raw_q.put(None)
 
-        task_id = msg["task_id"]
-        items = msg["items"]
-        t0 = time.time()
+    def preprocess_loop() -> None:
+        """raw_q → decode (GIL-releasing sf/soxr on the IO pool) → ready_q."""
+        while True:
+            msg = raw_q.get()
+            if msg is None:
+                ready_q.put(None)
+                return
+            task_id, items = msg["task_id"], msg["items"]
+            t0 = time.time()
+            try:
+                preps = list(ex.map(prep, items))
+                kept_items = []
+                skipped_ids = []
+                for it, arrs in preps:
+                    if arrs is None:
+                        skipped_ids.append(it["id"])
+                        continue
+                    kept_items.append({
+                        **it,
+                        "y16": arrs.get(SHARED_SR),
+                        "y32": arrs.get(PANNS_SR),
+                    })
+                ready_q.put(("task", task_id, kept_items, skipped_ids, t0))
+            except Exception as e:
+                ready_q.put(("error", task_id, str(e)))
+
+    threading.Thread(target=reader_loop, daemon=True, name="stdin-reader").start()
+    threading.Thread(target=preprocess_loop, daemon=True, name="preprocess").start()
+
+    # Main thread: GPU inference + stdout emit.
+    while True:
+        entry = ready_q.get()
+        if entry is None:
+            break
+        if entry[0] == "error":
+            _, task_id, err = entry
+            emit({"type": "error", "task_id": task_id, "error": err, "retryable": True})
+            continue
+        _, task_id, kept_items, skipped_ids, t0 = entry
         try:
-            preps = list(ex.map(prep, items))
-            kept_items = []
-            skipped_ids = []
-            for it, arrs in preps:
-                if arrs is None:
-                    skipped_ids.append(it["id"])
-                    continue
-                kept_items.append({
-                    **it,
-                    "y16": arrs.get(SHARED_SR),
-                    "y32": arrs.get(PANNS_SR),
-                })
             if not kept_items:
                 emit({"type": "result", "task_id": task_id, "rows": [],
                       "skipped_ids": skipped_ids, "metrics": {"items_s": 0.0}})

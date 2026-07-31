@@ -510,19 +510,8 @@ async def run_filter_acoustic(
         "NUMEXPR_NUM_THREADS": "1",
     }
     if gpu_ids:
-        # onnxruntime-gpu 1.27 needs libcudart.so.13/libcudnn.so — not on the
-        # default loader path, but torch's own pip-bundled CUDA 13 runtime
-        # (nvidia-* wheels) ships them; point workers at that instead of
-        # requiring a separate system CUDA toolkit install.
-        import nvidia
-        nvidia_root = Path(nvidia.__path__[0])
-        cuda_lib_dirs = [
-            str(nvidia_root / sub / "lib")
-            for sub in ("cu13", "cudnn", "cuda_runtime")
-            if (nvidia_root / sub / "lib").is_dir()
-        ]
-        existing = os.environ.get("LD_LIBRARY_PATH", "")
-        worker_env["LD_LIBRARY_PATH"] = ":".join(cuda_lib_dirs + ([existing] if existing else []))
+        from pipeline.workers.gpu_base import onnxruntime_gpu_ld_library_path
+        worker_env = onnxruntime_gpu_ld_library_path(worker_env)
 
     handles = {}
     for i, pool_name in enumerate(pool_names):

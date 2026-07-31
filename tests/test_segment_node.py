@@ -14,6 +14,7 @@ from pipeline.nodes.segment import (
     TARGET_SR,
     _check_legacy_sidecar,
     _pregate_one,
+    _pregate_score,
     _segment_id,
     _segments_out_dir,
     _vad_cut_one,
@@ -141,6 +142,50 @@ def test_pregate_one_rejects_low_snr(tmp_path):
     assert result["pass"] is False
     assert result["fail_reason"] == "snr"
     assert result["dnsmos"] is None  # DNSMOS skipped once SNR already failed
+
+
+# ---------------------------------------------------------------------------
+# _pregate_score() — pure scoring core extracted 2026-07-31 for PregateWorker's
+# GPU subprocess path; _pregate_one() delegates to it after its own sf.read().
+# ---------------------------------------------------------------------------
+
+def test_pregate_score_rejects_low_snr():
+    rng = np.random.default_rng(0)
+    wav = rng.normal(scale=0.1, size=TARGET_SR * 2).astype(np.float32)
+
+    result = _pregate_score(wav, TARGET_SR, min_snr=999.0, min_dnsmos=0.0)
+    assert result["pass"] is False
+    assert result["fail_reason"] == "snr"
+    assert result["dnsmos"] is None  # DNSMOS skipped once SNR already failed
+
+
+def test_pregate_score_fail_open_on_dnsmos_exception():
+    rng = np.random.default_rng(0)
+    quiet = rng.normal(scale=0.001, size=TARGET_SR).astype(np.float32)
+    loud = rng.normal(scale=0.5, size=TARGET_SR).astype(np.float32)
+    wav = np.concatenate([quiet, loud])  # passes a low min_snr so DNSMOS runs
+
+    def _boom(*a, **kw):
+        raise RuntimeError("simulated DNSMOS session failure")
+
+    result = _pregate_score(wav, TARGET_SR, min_snr=0.0, min_dnsmos=3.0, dnsmos_instance=_boom)
+    assert result["pass"] is True  # fail-open, not filter.acoustic's dnsmos_error reject
+    assert result["fail_reason"] is None
+    assert result["snr_db"] is None
+    assert result["dnsmos"] is None
+
+
+def test_pregate_score_matches_pregate_one_on_same_audio(tmp_path):
+    wav_path = tmp_path / "quiet.wav"
+    rng = np.random.default_rng(0)
+    wav = rng.normal(scale=0.1, size=TARGET_SR * 2).astype(np.float32)
+    sf.write(str(wav_path), wav, TARGET_SR, subtype="PCM_16")
+
+    via_file = _pregate_one("seg_quiet", str(wav_path), min_snr=999.0, min_dnsmos=0.0)
+    via_array = _pregate_score(wav, TARGET_SR, min_snr=999.0, min_dnsmos=0.0)
+
+    for key in ("snr_db", "dnsmos", "pass", "fail_reason"):
+        assert via_file[key] == via_array[key]
 
 
 # ---------------------------------------------------------------------------

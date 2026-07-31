@@ -391,6 +391,189 @@ principled)
   identical single-writer-across-processes limitation (WAL mode only helps reader/writer
   overlap within its own model, not multi-writer), so it would not solve the actual problem
   and would sacrifice DuckDB's columnar analytics performance for nothing.
+- **Progress 2026-07-31 (later same day) — `torch.set_num_threads(1)` gap found in
+  `pregate.snr` itself, fixed; fresh solo baselines measured for both nodes; strategy switched
+  from paired to sequential.** User asked to run `pregate.snr`/`label.suite` individually to
+  get clean baselines. Stopped the live two-phase-split Phase 2 job (`run-many pregate.snr
+  --threads 8 --dnsmos-threads 4 -- label.suite`, PID 509597 — SIGTERM, safe: anti-join
+  discovery resumes cleanly, no work lost) and its now-redundant watcher
+  (`phase2_watcher_b.sh`). Ran `pregate.snr` solo at `--threads 16`: only 2 progress log lines
+  in 3+ minutes, `ps` showed **579 threads** and 94-97% CPU on `%nice` alone with essentially no
+  progress — a live oversubscription stall, not just "slow". Root cause: `run_pregate_snr()`'s
+  docstring claims "same architecture as segment.vad_cut" but never actually copied
+  `vad_cut`'s `torch.set_num_threads(1)` call (added earlier in this same T14 thread for
+  Silero VAD) — `_pregate_one()`'s `torchaudio.transforms.Resample()` step runs uncapped, so
+  every worker thread's resample call fights for torch's global intra-op pool (defaults to
+  `os.cpu_count()`). This is a **third**, previously-unnoticed source of the same
+  oversubscription class as the DNSMOS singleton (fixed earlier above) and vad_cut's own VAD
+  forward pass (also fixed earlier above) — just never audited for `pregate.snr`'s resample
+  step specifically. Fixed identically: added `torch.set_num_threads(1)` in
+  `run_pregate_snr()` right before the `ThreadPoolExecutor` starts (`pipeline/nodes/segment.py`).
+  **Clean solo baselines measured after the fix** (each read from the first stable
+  5000-row progress line, `--dnsmos-threads 4` held constant):
+  | `--threads` | rate | thread count (`nlwp`) | CPU |
+  |---|---|---|---|
+  | 8 | 10.7/s | 203 | 91-94% busy (`%nice`) |
+  | 16 | 14.3/s | 211 | 93-96% busy |
+  | 24 | 15.2/s | 219 | ~95% busy, diminishing (+34% then +6%) |
+  **Chose `--threads 16` as the solo/backlog-draining sweet spot** — most of the available gain
+  (14.3 vs 15.2/s) without the marginal extra threads. Note this solo-16 rate (14.3/s) is
+  *faster* than the old paired rate (9.8-10.0/s) reported earlier this same thread — meaning
+  pairing was costing `pregate.snr` itself too, not just riding on `label.suite`'s back as
+  previously assumed, once the torch fix is in play.
+  `label.suite` solo (defaults: `--devices cuda:0,cuda:1 --gpu-policy cap --batch 16`):
+  **65.8-66.5/s and rising**, over 3x the paired rate (20.0-20.9/s) measured earlier this
+  thread, and notably above the old 2026-07-18 T23 solo baseline (48.5/s) — likely a lighter
+  backlog subset or library/model updates since then, not re-investigated. **Investigated the
+  `pools={'gpu.1': {'in_use': 0, ...}}` reading that persisted even solo** (this was going to be
+  the next "double it" lever): directly confirmed via `ps -p <gpu.1 worker pid>` (83-89% CPU)
+  and `nvidia-smi --query-compute-apps` (both worker PIDs listed, ~6.2GB VRAM each, on distinct
+  GPU UUIDs) that the `cuda:1` worker subprocess **is** actively processing batches the whole
+  time — `in_use=0` for `gpu.1` in every periodic log line is a **cosmetic bug in
+  `registry.snapshot()`/the `Sampler`** (`pipeline/nodes/label_suite.py`), not real starvation.
+  Not fixed this session (display-only, doesn't affect throughput) — flagged here for whoever
+  next touches `PoolRegistry`/`Sampler`.
+  **Decision: paired/colive execution no longer pays off for this pair, switched to strict
+  sequential.** With the torch fix, `pregate.snr` alone already saturates 91-96% CPU at just
+  16 threads — pairing it with anything CPU-hungry (like `label.suite`'s per-worker audio
+  decode) can only trade one node's throughput for the other's, not add capacity neither has.
+  Concretely: paired, `label.suite` drops from 66.5/s to ~20/s (3.3x) while `pregate.snr` gains
+  almost nothing (9.8-10.7/s either way) — a bad trade now that `pregate.snr`'s own solo rate is
+  no longer bottlenecked by the torch bug. Let the running `label.suite` solo test (508,075-row
+  backlog, already 65.8/s and climbing) continue as real backlog progress instead of
+  discarding it, and queued a new watcher
+  (`sequential_watcher_20260731.sh`, scratchpad, polls the `label.suite` PID every 30s) to
+  auto-launch `pipe run pregate.snr --threads 16 --dnsmos-threads 4` (full ~1.65M-row backlog)
+  the moment `label.suite` finishes its own (~505k remaining / 65.8/s ≈ 2.1h). Estimated total
+  wall-clock for both backlogs this way: ~2.1h + ~1.65M/15/s ≈ 30.6h ≈ **32.7h**, vs. the
+  previous paired-Phase-2 estimate of ~48.8h (dominated by `pregate.snr`'s own paired-suppressed
+  9.8/s) — roughly a third faster end-to-end, on top of both nodes now individually running at
+  their true solo capacity instead of an artificially depressed paired one.
+- **Progress 2026-07-31 (later still) — `label.suite` decode-thread-pool experiment: null
+  result; real bottleneck is GPU compute (~75-97% sustained, confirmed via `nvidia-smi dmon`),
+  not CPU decode.** Follow-up to the above: user asked whether `label.suite` itself had been
+  tuned yet (only a solo baseline had been measured, no code-level experiment). Traced
+  `label.suite`'s supervisor loop (`pipeline/nodes/label_suite.py:worker_loop`) and found it is
+  strictly synchronous per batch — `await handle.send_task(...)` then `await
+  handle.read_message(...)` — so the worker subprocess's decode phase (`ThreadPoolExecutor`,
+  hardcoded `io_workers=6`, never exposed past the subprocess boundary) and its GPU forward
+  phase (`forward_batch`: batched LID, batched PANNs, then a **per-item Python loop** over
+  `_osd_infer` — not batched) never overlap. Noted `asr.transcribe`/`align.chars` already solved
+  this exact class of problem with a `--prefetch` double-buffered dispatch (2026-07-14, ported
+  2026-07-21: keeps N tasks in flight per worker so decode of batch N+1 overlaps GPU compute of
+  batch N) — `label.suite` never got the same treatment.
+  **Experiment**: added `io_workers` passthrough (`run_label_suite()` new param, `--io-workers`
+  CLI flag on `label.suite`'s subparser, default kept at 6 for backward compat) so the
+  subprocess's decode pool size is actually controllable instead of permanently hardcoded.
+  `pytest tests/test_run_many.py -k suite` still passes (1 passed). Killed the live solo backlog
+  job (PID 570019, SIGTERM, safe — anti-join resume) and its watcher, relaunched against the
+  same real backlog with `--io-workers 16` (PID 584722).
+  **Result: no measurable improvement** — 64.4/s at `io_workers=16` vs. 65.8-66.5/s baseline at
+  the old hardcoded 6, i.e. flat to slightly worse (noise). A first ad-hoc `nvidia-smi` read
+  right after the restart showed misleadingly low GPU utilization (single-point samples: 0-50%,
+  caught mid-decode-gap) which briefly looked like "GPU is idle, CPU should be able to feed it
+  faster" — corrected by taking a **10-sample continuous `nvidia-smi dmon -s u -d 1 -c 10`**
+  window instead of single-shot queries: both GPUs actually run 52-97% SM utilization,
+  trending toward the high end (95-97% by the last samples). **Conclusion: GPU compute is
+  already the real bottleneck for `label.suite`, not decode threading** — `io_workers` was
+  never the lever to pull, which is exactly why raising it did nothing. Left the job running at
+  `--io-workers 16` (harmless either way, real backlog progress either way) rather than
+  restarting a third time to revert; relaunched `sequential_watcher_20260731.sh` pointed at the
+  new PID (584722) so the `pregate.snr` handoff still fires automatically.
+  **Real remaining headroom is modest (~10-25% of one GPU's idle gap, not "double it") and the
+  actual fix — batching `_osd_infer`'s per-item pyannote loop the same way `_panns_infer`
+  already bypasses the high-level wrapper for a padded-batch call, plus porting the
+  `--prefetch` double-buffer pattern from `asr.transcribe`/`align.chars` — is accuracy-sensitive
+  (wrong batching/padding on the OSD model could silently corrupt overlap-detection output, not
+  just slow it down) and was NOT attempted against the live production backlog under time
+  pressure.** Flagged here as a legitimate but non-trivial follow-up for whoever next has time
+  to validate a batched-OSD change against `calibration_review` ground truth before trusting it
+  corpus-wide — not blocking, current solo throughput (~64-66/s) is already the right regime
+  to be running in.
+- **Progress 2026-07-31 (later still, follow-up) — OSD batching investigated and rejected;
+  documented as a bigger, deferred sliding-window rewrite; proceeding with prefetch only.**
+  User asked to implement both of the above-flagged levers. Before writing any code, read
+  `pyannote/segmentation-3.0`'s actual architecture (`PyanNet`: SincNet → **bidirectional
+  LSTM** (`nn.LSTM`, `bidirectional=True`, 2 layers) → linear → classifier,
+  `.venv/lib/python3.12/site-packages/pyannote/audio/models/segmentation/PyanNet.py`).
+  `PyanNet.forward()` calls `self.lstm(...)` directly on the raw tensor with **no
+  `pack_padded_sequence`/masking** — so naively zero-padding a batch of different-length
+  segments would let the backward-direction LSTM pass see trailing zero-padding when
+  computing hidden state for real frames, most severely near each segment's tail. This is
+  not cosmetic: `overlap_ratio` is a hard `< 0.05` gate in `quality_tier.assign`
+  (`pipeline/nodes/quality_tier.py:26`, `B_OVERLAP_MAX`), so drift near that boundary could
+  flip a segment's A/B acoustic-tier classification.
+  Confirmed `Inference.infer()` (the method backing `window="whole"`) already accepts a
+  pre-batched `(N, channel, samples)` tensor and `Model.num_frames(num_samples)` gives an
+  exact per-item frame count for slicing off padding — so the *plumbing* for batching exists.
+  But WebSearch + `gh issue view 1404 --repo pyannote/pyannote-audio` surfaced the maintainer
+  (`hbredin`) answering this exact question directly: **"Short answer: no."** — cross-file/
+  variable-length batch inference is not supported for this model family, because "the model
+  was trained with chunks of [fixed duration] so it is not a good idea to give it longer or
+  shorter waveforms. That is the whole point of the `Inference` class: chunking with the
+  correct duration." I.e. the padding-contamination issue above is real, but even a
+  perfectly-masked/packed batch would still be wrong, because the deeper problem is that
+  `label_suite.py` already calls `Inference(window="whole")` on full 3-20s segments instead
+  of the model's native fixed training-chunk duration via `window="sliding"` — a pre-existing
+  property of the current (unbatched) code, not something introduced by this investigation,
+  but the actual prerequisite for doing this "properly" turns out to be a **rewrite of how
+  overlap-detection windows each segment** (switch to `window="sliding"` at the model's native
+  chunk duration, aggregate per-segment from the resulting per-chunk scores), which would
+  change the computed `overlap_ratio` for every existing labeled segment and require
+  re-validating against `quality_tier`'s existing A/B split before trusting it corpus-wide —
+  an order of magnitude bigger than "add batching" and explicitly out of scope for this
+  session. **Decision (owner, this session): do not implement OSD batching or the
+  sliding-window rewrite now. Documented here for whoever picks it up.** If revisited: (1)
+  switch `_osd_infer` to `window="sliding"` at the model's native `training_duration`, (2)
+  aggregate per-chunk scores back to one segment-level `overlap_ratio`/`overlap_sec`/
+  `speech_ratio` (needs a defined aggregation rule — mean? max? weighted by chunk overlap? —
+  not decided), (3) re-run `speaker.cluster`-style full recompute, (4) sanity-check the new
+  values against the existing 17 `not_single_speaker` + 198 `verified` `calibration_review`
+  rows AND against `quality_tier`'s current Tier A/B counts before trusting corpus-wide, since
+  this changes a value that gates real exclusions. Only the CPU-decode-vs-GPU-compute
+  `--prefetch` double-buffer (proven pattern in `asr.transcribe`/`align.chars`) is being
+  implemented this session — no correctness risk, no change to any model's output, pure
+  supervisor/worker dispatch-timing change.
+  **`--prefetch` implemented and smoke-tested (same session).** Ported the exact
+  `asr.transcribe`/`align.chars` double-buffer pattern into `label.suite`:
+  `run_label_suite()`'s `worker_loop` now has a `dispatch_next()`/`inflight` dict (default
+  `prefetch=2`, `--prefetch` CLI flag added to the `label.suite` subparser, plumbed through
+  both `cmd_run_label_suite()` and `_run_many_adapt_label_suite()`), with `pool.acquire()`
+  narrowed to wrap only the send (not the full send+receive round trip) so up to `prefetch`
+  batches can be in flight per GPU worker. Worker-subprocess side (`worker_main()`) converted
+  from the old strictly-sequential decode-then-forward loop to the same 3-thread pipeline as
+  `asr.py`'s worker (`[stdin reader] -> raw_q -> [prep thread + IO pool] -> ready_q -> [main
+  thread: GPU forward_batch + emit]`, bounded `maxsize=2` queues) — `forward_batch`'s LID/PANNs/
+  OSD fan-out itself is untouched, this only changes when decode happens relative to GPU
+  compute. Vestigial `queue.task_done()` calls removed (nothing calls `.join()` on that queue,
+  matching `asr.py`'s already-converted state).
+  Could not smoke-test with `--limit` against the real catalog as usual (per the
+  `pipeline-node` skill checklist) — `label.suite`'s backlog is fully drained (0 discoverable
+  rows right now) AND `pregate.snr` (PID 610339) holds the DuckDB write lock for its live
+  1.65M-row run, so even a read-only catalog connection fails
+  (`_duckdb.IOException: Could not set lock...`) — confirmed this is what caused
+  `tests/test_orchestrator.py::test_label_{music,prosody,suite}_kill_resume_no_duplicates` and
+  14 `tests/test_catalog.py` tests to fail/error in a full `pytest tests/` run (`4 failed, 657
+  passed, 14 errors`) — pre-existing single-writer-lock behavior, unrelated to this change (all
+  failures show the identical `Conflicting lock is held ... PID 610339` error). Instead ran a
+  standalone protocol-level smoke test (scratchpad
+  `smoke_label_suite_prefetch.py`) that bypasses the catalog entirely: spawned a real
+  `label.suite` worker subprocess directly via `spawn_worker()`, fed it 3 hand-built batches (6
+  real segment `.wav` files off `/mnt/Drive2/canto/segments/youtube/`, found via `glob` not
+  DB), dispatching 2 tasks before reading any result (exercising the same in-flight-N pattern
+  the new supervisor code uses) and dispatching a 3rd as each result lands. All 3 batches
+  returned correctly matched by `task_id`, all rows had non-null lang/overlap/music with sane
+  values (`yue_prob` 0.9998-0.9999, `overlap_ratio` 0.0 for these single-speaker clips,
+  `music_prob` 0.04-0.89 spread), no deadlock, worker shut down cleanly, `pregate.snr` unaffected
+  throughout (GPU0/1 headroom checked via `nvidia-smi` before running: pregate.snr's own worker
+  processes hold ~5-6GB/GPU, plenty of room left for a `--mem-fraction 0.35` label.suite worker).
+  `tests/test_run_many.py -k suite` (the `conn=None`-injection regression test) still passes
+  with the new `prefetch` kwarg. **Not yet run against the real backlog** — there is currently
+  no `label.suite` backlog to run against (drained this session, see the entry above); this will
+  get its first real corpus-wide exercise whenever new segments needing lang/overlap/music
+  labels next land (e.g. after the next `segment.vad_cut`/`segment.diarize` pass), at which
+  point the actual throughput delta vs. the pre-prefetch baseline (~64-66/s solo) should be
+  measured and recorded here.
 - **What**: measured during the T7 chain resume run — `asr.agreement` (CPU-only stage)
   used only 471% CPU (4.7 of 48 cores, `load average` 7.06/48); during the preceding
   `asr.transcribe` stage each GPU sat at pool `target=1` using only ~2.7GB/24GB VRAM per
@@ -543,6 +726,79 @@ principled)
        urgency right now — `vad_cut`'s backlog is fully drained as of
        2026-07-31, so no in-flight processing is affected either way; only
        matters for raw files ingested from here on.
+- **Progress 2026-07-31 (later still) — `pregate.snr` ported to GPU (onnxruntime-gpu), same
+  subprocess-worker-pool architecture as `filter.acoustic`'s 2026-07-14 T17 GPU offload.**
+  User asked for a plan then approved implementing it. Added `gpu_ids`/`n_gpu_workers` params
+  to `run_pregate_snr()` (`pipeline/nodes/segment.py`) — omitting `--gpu` leaves the existing
+  CPU `ThreadPoolExecutor` path completely unchanged (the live CPU backlog run, PID 610339,
+  was never touched or disrupted). New: `PregateWorker(GPUWorkerBase)` (mirrors
+  `AcousticWorker`, reuses `filter.py`'s `_build_capped_dnsmos(threads, gpu_id=...)` as-is),
+  `_worker_main_pregate()` subprocess entrypoint (extends `segment.py`'s existing `--node`
+  dispatcher, was diarize-only before), `_run_pregate_snr_gpu()` supervisor path (`PoolRegistry`
+  + `spawn_worker`, round-robin across `--gpu 0,1`, same queue-dispatch shape as
+  `run_filter_acoustic`). Extracted the `nvidia.__path__`-based `LD_LIBRARY_PATH` builder
+  (previously inlined in `filter.py`) into a shared `onnxruntime_gpu_ld_library_path()` helper
+  in `pipeline/workers/gpu_base.py`, used by both nodes now. Extracted `_pregate_one()`'s
+  scoring core into a pure `_pregate_score(wav48, sr, min_snr, min_dnsmos, dnsmos_instance)`
+  (no file I/O) so the GPU worker's decoded-array path and the CPU path's `sf.read()` path
+  share identical scoring logic — deliberately preserved `_pregate_one`'s fail-open-on-any-
+  exception semantics (NOT `filter.acoustic`'s `dnsmos_error`-rejects convention; the two nodes
+  intentionally disagree here, see the new function's docstring). CLI: `--gpu`
+  (comma-separated device ids) and `--gpu-workers` (default 4) added to `p_run_pregate`;
+  `_run_many_adapt_pregate_snr` deliberately left unchanged (GPU path is standalone-only, not
+  exposed under `run-many`/colive, matching `filter.acoustic`'s own precedent and CLAUDE.md's
+  never-interleave-two-GPU-models-under-run-many rule).
+  **Real environment bug found and fixed**: `uv pip install --reinstall onnxruntime-gpu`
+  grabs the latest version (1.28.0), which forces a `numpy` bump to 2.5.1 — `numba`
+  (imported transitively by `librosa.feature.melspectrogram`, which DNSMOS's
+  `audio_melspec()` calls) hard-refuses to run on numpy > 2.4 at runtime, so **both the CPU
+  and GPU DNSMOS paths silently broke** (`dnsmos_error` on every clip) the moment the reinstall
+  landed. Root cause matches the project's standing uv-sync-danger pattern: the original
+  2026-07-14 `onnxruntime-gpu` install was untracked (outside `uv.lock`, `onnxruntime` stays
+  pinned to plain CPU `1.26.0` transitively via `faster-whisper`) and was silently clobbered by
+  some later `uv sync`-driven rebuild with no revert ever logged — this session's `--reinstall`
+  hit the exact same untracked-package trap a second time, just with a newer default version.
+  **Fixed by pinning `onnxruntime-gpu==1.27.0` explicitly** (the exact version T17 already
+  proved working in 2026-07-14) alongside `numpy<2.5` — `uv pip install "onnxruntime-gpu==1.27.0"
+  "numpy<2.5"` resolved cleanly back to `numpy==2.4.6`. **Always pin the version when
+  reinstalling onnxruntime-gpu on this machine — do not take the resolver's default.**
+  Full `pytest tests/` re-run after the numpy/onnxruntime-gpu swap: `660 passed, 4 failed, 14
+  errors` — the same pre-existing DuckDB-write-lock failures as every other session this week
+  (live `pregate.snr` PID 610339 holds the lock), zero new failures from the dependency bump.
+  **Correctness verification, three layers**: (1) `AcousticWorker` (filter.acoustic's own
+  class) CPU-vs-GPU on 5 real segments: 3/4 DNSMOS-scored clips byte-identical, 1 differed by
+  0.01 (rounding-level onnxruntime CPU-vs-CUDA provider noise, does not flip pass/fail) — a
+  genuine small deviation from T17's originally-reported "exact match |Δ|=0.0", worth noting
+  honestly rather than re-asserting the old claim on a bigger sample. (2) A standalone
+  `spawn_worker`-based smoke test (`scratchpad/smoke_pregate_gpu.py`) against the actual new
+  `_worker_main_pregate` subprocess (not just `AcousticWorker` directly) on 8 real segments:
+  all `pass`/`fail_reason`/`snr_db` identical to the CPU `_pregate_one()` path, `dnsmos` within
+  0.002 — PASS. (3) A faithful CPU-vs-GPU comparison calling the real public `run_pregate_snr()`
+  (both branches, unmodified) against a scratch in-memory DuckDB catalog seeded with 1,500 real
+  segment paths (`scratchpad/bench_pregate_gpu_vs_cpu.py`, real catalog unavailable — locked by
+  the live CPU backlog job): **pass/fail_snr/fail_dnsmos/errors counts identical between CPU
+  and GPU (677/740/83/0 both) at N=1500** — the decision-level correctness that actually
+  matters end-to-end.
+  **Throughput — real numbers, with an important confound flagged**: at N=300, CPU 7.63/s vs
+  GPU 14.86/s (1.95×); at N=1500, CPU 7.28/s vs GPU 48.41/s (6.65×). **Both benchmark runs
+  executed while the live production `pregate.snr` CPU job (PID 610339, `--threads 16`) was
+  still running concurrently on the same machine** (deliberately not stopped, to avoid
+  disrupting real backlog progress) — this means the CPU-path benchmark numbers above are
+  measured under real CPU contention against another `--threads 16` DNSMOS job, while the
+  GPU path's CPU footprint (decode + 4 onnxruntime intra-op threads/worker) is much lighter
+  and largely unaffected. The benchmarked CPU rate (7.3-7.6/s) is well below the clean
+  production solo baseline measured earlier today (14.3/s @ `--threads 16`, see above in this
+  same T14 section) — consistent with contention suppressing it by roughly half. **A more
+  credible clean-comparison estimate is GPU's measured absolute rate (~48/s, low CPU
+  footprint, probably contention-robust) against the earlier clean CPU solo baseline (~14.3/s)
+  — roughly ~3.4×** — take the 6.65× figure as an upper bound inflated by CPU contention, not
+  the number to plan capacity around. **Not yet measured**: a true clean side-by-side (live CPU
+  job stopped or finished first) at real backlog scale. Recommended next step for whoever picks
+  this up: once the live `pregate.snr` CPU backlog run finishes (or is intentionally paused),
+  relaunch on the GPU path (`pipe run pregate.snr --gpu 0,1 --gpu-workers 8` — following
+  `filter.acoustic`'s own finding that ~8 workers/GPU was its practical ceiling before
+  dispatch-loop overhead dominated, not yet re-verified for this node's lighter per-item cost)
+  against the real remaining backlog, and record the actual clean rate here.
 
 ---
 

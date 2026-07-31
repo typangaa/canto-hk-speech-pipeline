@@ -176,6 +176,8 @@ def cmd_run_label_suite(args: argparse.Namespace) -> int:
         gpu_policy=args.gpu_policy,
         batch_size=args.batch,
         mem_fraction=args.mem_fraction,
+        io_workers=args.io_workers,
+        prefetch=args.prefetch,
         limit=args.limit,
     ))
     print(f"\nDone: {result}")
@@ -605,6 +607,8 @@ async def _run_many_adapt_label_suite(args: argparse.Namespace, conn) -> dict:
         gpu_policy=args.gpu_policy,
         batch_size=args.batch,
         mem_fraction=args.mem_fraction,
+        io_workers=args.io_workers,
+        prefetch=args.prefetch,
         limit=args.limit,
     )
 
@@ -749,6 +753,7 @@ def cmd_run_pregate_snr(args: argparse.Namespace) -> int:
     from pipeline.nodes.segment import run_pregate_snr
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    gpu_ids = [int(x) for x in args.gpu.split(",")] if args.gpu else None
     result = asyncio.run(run_pregate_snr(
         min_snr=args.min_snr,
         min_dnsmos=args.min_dnsmos,
@@ -756,6 +761,8 @@ def cmd_run_pregate_snr(args: argparse.Namespace) -> int:
         dnsmos_threads=args.dnsmos_threads,
         batch_size=args.batch,
         limit=args.limit,
+        gpu_ids=gpu_ids,
+        n_gpu_workers=args.gpu_workers,
     ))
     print(f"\nDone: {result}")
     return 0
@@ -1331,6 +1338,12 @@ def main() -> int:
     p_run_suite.add_argument("--mem-fraction", type=float, default=0.35,
                               help="hosts 3 models (mms-lid+pyannote+PANNs) in one process — "
                                    "needs more headroom than label.music's single-model 0.15")
+    p_run_suite.add_argument("--io-workers", type=int, default=6,
+                              help="decode+resample thread-pool size inside each worker subprocess "
+                                   "(sf.read releases the GIL; raise if CPU has headroom -- see T14)")
+    p_run_suite.add_argument("--prefetch", type=int, default=2,
+                              help="tasks kept in flight per worker so CPU decode of batch N+1 "
+                                   "overlaps GPU forward of batch N (1 = old sequential behaviour)")
     p_run_suite.add_argument("--limit", type=int, default=None)
     p_run_suite.set_defaults(func=cmd_run_label_suite)
     p_run_align = run_sub.add_parser("align.chars", help="P0 (docs/PAUSE_TOKEN_PUNCTUATION_PLAN.md): char-level forced alignment via Qwen3-ForcedAligner, gold+auto_gold scope only")
@@ -1365,14 +1378,22 @@ def main() -> int:
     p_run_vadcut.add_argument("--limit", type=int, default=None,
                                help="process only the first N discovered raw files (testing)")
     p_run_vadcut.set_defaults(func=cmd_run_segment_vad_cut)
-    p_run_pregate = run_sub.add_parser("pregate.snr", help="P3: fast SNR+DNSMOS pre-gate before ASR (CPU, pipeline-cut segments only)")
+    p_run_pregate = run_sub.add_parser("pregate.snr", help="P3: fast SNR+DNSMOS pre-gate before ASR (CPU by default, --gpu for onnxruntime-gpu DNSMOS, pipeline-cut segments only)")
     p_run_pregate.add_argument("--min-snr", type=float, default=25.0)
     p_run_pregate.add_argument("--min-dnsmos", type=float, default=3.0, help="set 0 to skip DNSMOS")
-    p_run_pregate.add_argument("--threads", type=int, default=None, help="thread-pool size (default: min(16, 2*ncpu))")
+    p_run_pregate.add_argument("--threads", type=int, default=None, help="thread-pool size (default: min(16, 2*ncpu)) -- CPU path only, ignored when --gpu is set")
     p_run_pregate.add_argument("--dnsmos-threads", type=int, default=4,
-                                help="onnxruntime intra_op_num_threads cap for the shared DNSMOS session "
+                                help="onnxruntime intra_op_num_threads cap per DNSMOS session "
                                      "(default: 4 -- keeps the session from grabbing all CPU cores per call, "
-                                     "see pending_task.md T14 colive CPU-oversubscription entry)")
+                                     "see pending_task.md T14 colive CPU-oversubscription entry). Also used as "
+                                     "the per-worker cap on the --gpu path")
+    p_run_pregate.add_argument("--gpu", type=str, default=None,
+                                help="comma-separated CUDA device ids to round-robin DNSMOS onto (default: CPU-only). "
+                                     "Requires onnxruntime-gpu (pin ==1.27.0 -- 1.28.0 forces a numpy bump that "
+                                     "breaks numba/librosa's DNSMOS melspectrogram call, see pending_task.md T14)")
+    p_run_pregate.add_argument("--gpu-workers", type=int, default=4,
+                                help="number of GPU worker subprocesses, round-robinned across --gpu's device ids "
+                                     "(default: 4, mirrors filter.acoustic's --workers)")
     p_run_pregate.add_argument("--batch", type=int, default=500)
     p_run_pregate.add_argument("--limit", type=int, default=None)
     p_run_pregate.set_defaults(func=cmd_run_pregate_snr)

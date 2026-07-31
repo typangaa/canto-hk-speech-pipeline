@@ -8,11 +8,30 @@ instead of re-implementing its own OOM backoff.
 
 import logging
 from abc import ABC, abstractmethod
+from pathlib import Path
 from typing import Any
 
 import torch
 
 log = logging.getLogger(__name__)
+
+
+def onnxruntime_gpu_ld_library_path(base_env: dict) -> dict:
+    """Points onnxruntime-gpu's CUDA imports at torch's pip-bundled CUDA 13
+    runtime (nvidia-* wheels) instead of requiring a system CUDA toolkit
+    install. onnxruntime-gpu needs libcudart.so.13/libcudnn.so, which aren't
+    on the default loader path (2026-07-14 filter.acoustic GPU-offload,
+    DECISIONS.md; extracted for reuse by pregate.snr 2026-07-31)."""
+    import nvidia
+
+    nvidia_root = Path(nvidia.__path__[0])
+    cuda_lib_dirs = [
+        str(nvidia_root / sub / "lib")
+        for sub in ("cu13", "cudnn", "cuda_runtime")
+        if (nvidia_root / sub / "lib").is_dir()
+    ]
+    existing = base_env.get("LD_LIBRARY_PATH", "")
+    return {**base_env, "LD_LIBRARY_PATH": ":".join(cuda_lib_dirs + ([existing] if existing else []))}
 
 
 class GPUWorkerBase(ABC):

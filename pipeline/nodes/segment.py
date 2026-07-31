@@ -1439,18 +1439,20 @@ def discover_pregate(conn) -> list[tuple]:
     return conn.execute(PREGATE_DISCOVER_SQL).fetchall()
 
 
-def _pregate_one(
-    seg_id: str,
-    audio_path: str,
+def _pregate_score(
+    wav48: np.ndarray,
+    sr: int,
     min_snr: float,
     min_dnsmos: float,
     dnsmos_instance=None,
 ) -> dict:
-    """Compute SNR + DNSMOS for one segment.  Runs in a thread-pool worker.
+    """Scoring core of _pregate_one(), extracted 2026-07-31 so the GPU
+    subprocess path (PregateWorker, decode done by the caller via bus.py's
+    decode()) shares the exact same SNR+DNSMOS logic as the in-process CPU
+    path instead of a second copy. Takes an already-decoded waveform, no file
+    I/O, no id/provenance (caller adds those).
 
-    Ports the per-segment logic from scripts/03b_acoustic_pregate.py's main()
-    loop verbatim:
-      1. Read WAV, compute SNR with compute_pregate_snr().
+      1. Compute SNR with compute_pregate_snr().
       2. If SNR < threshold: fail('snr'), skip DNSMOS.
       3. Else if min_dnsmos > 0: compute DNSMOS via dnsmos_instance if given
          (a pre-built, thread-safe, capped-intra_op_num_threads instance from
@@ -1460,17 +1462,14 @@ def _pregate_one(
          one, e.g. a direct unit-test call to this function).
       4. On any exception: fail-open (pass=True, both metrics=None) — matches
          03b's own exception handler which lets errors through rather than
-         blocking the pipeline on a corrupt-file edge case.
+         blocking the pipeline on a corrupt-file edge case. Deliberately NOT
+         filter.acoustic's "dnsmos_error -> reject" convention: pregate.snr is
+         a cheap pre-filter that lets uncertain clips through to the real gate
+         (filter.acoustic) rather than rejecting on its own uncertainty.
 
-    Returns a pregate table row dict.
+    Returns {snr_db, dnsmos, pass, fail_reason} — no id/provenance.
     """
     try:
-        import soundfile as sf
-
-        wav48, sr = sf.read(str(audio_path), dtype="float32", always_2d=False)
-        if wav48.ndim > 1:
-            wav48 = wav48.mean(axis=1)
-
         snr = compute_pregate_snr(wav48, sr)
         dns_score: Optional[float] = None
         reason: Optional[str] = None
@@ -1509,18 +1508,47 @@ def _pregate_one(
                 reason = "dnsmos"
 
         return {
-            "id": seg_id,
             "snr_db": snr,
             "dnsmos": dns_score,
             "pass": reason is None,
             "fail_reason": reason,
-            "provenance": "pregate_snr",
         }
 
     except Exception as exc:
-        log.warning(f"pregate.snr: error on {seg_id} ({audio_path}): {exc}")
+        log.warning(f"pregate.snr: scoring error: {exc}")
         # Fail-open: let the segment through rather than blocking the pipeline
         # on a corrupt-file edge case — verbatim 03b behaviour.
+        return {
+            "snr_db": None,
+            "dnsmos": None,
+            "pass": True,
+            "fail_reason": None,
+        }
+
+
+def _pregate_one(
+    seg_id: str,
+    audio_path: str,
+    min_snr: float,
+    min_dnsmos: float,
+    dnsmos_instance=None,
+) -> dict:
+    """Compute SNR + DNSMOS for one segment.  Runs in a thread-pool worker.
+
+    Reads the WAV then delegates to _pregate_score() for the actual scoring
+    logic. On a read failure, fails open the same way _pregate_score() does on
+    a scoring failure (03b's own exception handler behaviour).
+
+    Returns a pregate table row dict.
+    """
+    try:
+        import soundfile as sf
+
+        wav48, sr = sf.read(str(audio_path), dtype="float32", always_2d=False)
+        if wav48.ndim > 1:
+            wav48 = wav48.mean(axis=1)
+    except Exception as exc:
+        log.warning(f"pregate.snr: error on {seg_id} ({audio_path}): {exc}")
         return {
             "id": seg_id,
             "snr_db": None,
@@ -1529,6 +1557,275 @@ def _pregate_one(
             "fail_reason": None,
             "provenance": "pregate_snr",
         }
+
+    score = _pregate_score(wav48, sr, min_snr, min_dnsmos, dnsmos_instance)
+    return {"id": seg_id, "provenance": "pregate_snr", **score}
+
+
+class PregateWorker(GPUWorkerBase):
+    """DNSMOS scoring worker for pregate.snr's optional GPU subprocess path
+    (2026-07-31) -- mirrors filter.py's AcousticWorker exactly: same
+    underlying _build_capped_dnsmos() session builder, same onnxruntime
+    CUDAExecutionProvider offload proven correctness-identical to CPU in
+    DECISIONS.md's 2026-07-14 T17 entry. Only instantiated when
+    run_pregate_snr() is given gpu_ids; the default CPU path
+    (ThreadPoolExecutor + _pregate_one()) never touches this class.
+    """
+
+    def __init__(
+        self,
+        threads: int = 4,
+        gpu_id: int | None = None,
+        min_snr: float = DEFAULT_MIN_SNR,
+        min_dnsmos: float = DEFAULT_MIN_DNSMOS,
+    ) -> None:
+        self.threads = threads
+        self.gpu_id = gpu_id
+        self.min_snr = min_snr
+        self.min_dnsmos = min_dnsmos
+        super().__init__("cpu", fp16=False)  # onnxruntime manages its own GPU memory, not torch's
+
+    def load_model(self):
+        from pipeline.nodes.filter import _build_capped_dnsmos
+        log.info(f"Loading DNSMOS ONNX session (intra_op_num_threads={self.threads}, "
+                 f"gpu_id={self.gpu_id}) ...")
+        return _build_capped_dnsmos(self.threads, gpu_id=self.gpu_id)
+
+    def forward_batch(self, items: list[np.ndarray]) -> list[dict]:
+        return [_pregate_score(wav48, TARGET_SR, self.min_snr, self.min_dnsmos, self.model)
+                for wav48 in items]
+
+
+def _worker_main_pregate() -> None:
+    """Subprocess entry point for pregate.snr's GPU worker pool (2026-07-31,
+    architecture ported from filter.py's worker_main() -- see
+    run_pregate_snr()'s gpu_ids docstring). Reads JSONL task messages from
+    stdin, writes JSONL results to stdout. Decode goes through bus.py's
+    decode() (48kHz masters, same as filter.acoustic's worker), not the raw
+    sf.read() the in-process CPU path (_pregate_one) uses.
+    """
+    ap = argparse.ArgumentParser(description="pregate.snr GPU worker")
+    ap.add_argument("--node", default="pregate", help=argparse.SUPPRESS)
+    ap.add_argument("--threads", type=int, default=4,
+                     help="onnxruntime intra_op_num_threads cap per worker process")
+    ap.add_argument("--io-workers", type=int, default=4)
+    ap.add_argument("--gpu-id", type=int, default=None,
+                     help="CUDA device id for the DNSMOS ONNX session (default: CPU)")
+    ap.add_argument("--min-snr", type=float, default=DEFAULT_MIN_SNR)
+    ap.add_argument("--min-dnsmos", type=float, default=DEFAULT_MIN_DNSMOS)
+    args = ap.parse_args()
+
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr,
+                         format="%(asctime)s %(levelname)s %(message)s")
+
+    # Same torchaudio-resample oversubscription fix as the in-process CPU path
+    # (run_pregate_snr(), 2026-07-31 T14) and filter.py's worker_main() --
+    # torch defaults to a large intra-op pool for the Resample call inside
+    # _pregate_score(), on top of the onnxruntime session already capped above.
+    torch.set_num_threads(1)
+
+    worker = PregateWorker(threads=args.threads, gpu_id=args.gpu_id,
+                            min_snr=args.min_snr, min_dnsmos=args.min_dnsmos)
+
+    def emit(msg: dict) -> None:
+        sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+
+    emit({"type": "ready", "node": "pregate.snr", "pid": os.getpid(), "proto": 1})
+
+    ex = ThreadPoolExecutor(max_workers=args.io_workers)
+
+    from pipeline.audio.bus import decode
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        if msg["type"] == "shutdown":
+            break
+        if msg["type"] != "task":
+            continue
+
+        task_id = msg["task_id"]
+        items = msg["items"]
+        t0 = time.time()
+        try:
+            paths = [it["path"] for it in items]
+            wavs = list(ex.map(lambda p: decode(p, TARGET_SR), paths))
+            keep_idx = [i for i, w in enumerate(wavs) if w is not None and len(w) > 0]
+            skipped_ids = [items[i]["id"] for i in range(len(items)) if i not in set(keep_idx)]
+            if not keep_idx:
+                emit({"type": "result", "task_id": task_id, "rows": [],
+                      "skipped_ids": skipped_ids, "metrics": {"items_s": 0.0}})
+                continue
+            kept_wavs = [wavs[i] for i in keep_idx]
+            results = worker.infer_with_oom_halving(kept_wavs)
+            rows = []
+            for i, res in zip(keep_idx, results):
+                rows.append({"id": items[i]["id"], **res})
+            elapsed = time.time() - t0
+            emit({"type": "result", "task_id": task_id, "rows": rows, "skipped_ids": skipped_ids,
+                  "metrics": {"items_s": round(len(rows) / elapsed, 2) if elapsed > 0 else 0.0}})
+        except Exception as e:
+            emit({"type": "error", "task_id": task_id, "error": str(e), "retryable": True})
+
+    ex.shutdown(wait=False)
+
+
+async def _run_pregate_snr_gpu(
+    conn,
+    rows: list[tuple],
+    *,
+    min_snr: float,
+    min_dnsmos: float,
+    gpu_ids: list[int],
+    n_gpu_workers: int,
+    threads_per_worker: int,
+    batch_size: int,
+) -> dict:
+    """GPU subprocess-worker-pool path for pregate.snr (2026-07-31), same
+    architecture as filter.py's run_filter_acoustic -- see run_pregate_snr()'s
+    gpu_ids docstring. *rows* are (id, audio_path) tuples already
+    discovered/limited by the caller.
+    """
+    from pipeline.catalog.catalog import upsert_rows
+    from pipeline.orchestrator.journal import new_run_id, record_batch
+    from pipeline.orchestrator.pools import PoolRegistry
+    from pipeline.orchestrator.worker import spawn_worker
+    from pipeline.workers.gpu_base import onnxruntime_gpu_ld_library_path
+
+    registry = PoolRegistry()
+    pool_names = [f"gpu.{i}" for i in range(n_gpu_workers)]
+    for name in pool_names:
+        registry.register(name, target=1)
+
+    worker_env = {
+        **os.environ,
+        "OMP_NUM_THREADS": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "NUMEXPR_NUM_THREADS": "1",
+    }
+    worker_env = onnxruntime_gpu_ld_library_path(worker_env)
+
+    handles = {}
+    for i, pool_name in enumerate(pool_names):
+        gpu_id = gpu_ids[i % len(gpu_ids)]
+        cmd = [
+            sys.executable, "-m", "pipeline.nodes.segment", "--node", "pregate",
+            "--gpu-id", str(gpu_id),
+            "--threads", str(threads_per_worker),
+            "--min-snr", str(min_snr),
+            "--min-dnsmos", str(min_dnsmos),
+        ]
+        handle = await spawn_worker(cmd, env=worker_env)
+        await handle.wait_ready(timeout=120.0)
+        handles[pool_name] = handle
+        log.info(f"pregate.snr GPU worker ready: {pool_name} (pid={handle.pid}, gpu={gpu_id})")
+
+    run_id = new_run_id("pregate.snr")
+    queue: asyncio.Queue = asyncio.Queue()
+    for batch in _batches(rows, batch_size):
+        queue.put_nowait(batch)
+
+    processed = 0
+    passed = 0
+    failed_snr = 0
+    failed_dnsmos = 0
+    errors = 0
+    t0 = time.time()
+
+    async def worker_loop(pool_name: str, handle) -> None:
+        nonlocal processed, passed, failed_snr, failed_dnsmos, errors
+        pool = registry.get(pool_name)
+        while True:
+            try:
+                batch = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            items = [{"id": r[0], "path": r[1]} for r in batch]
+            async with pool.acquire():
+                await handle.send_task(f"{pool_name}-{processed}", items)
+                try:
+                    result = await handle.read_message(timeout=180.0)
+                except Exception as e:
+                    log.error(f"{pool_name}: batch failed: {e}")
+                    errors += len(batch)
+                    continue
+            if result["type"] == "error":
+                log.error(f"{pool_name}: worker error: {result['error']}")
+                errors += len(batch)
+                continue
+
+            out_rows = [
+                {"id": r["id"], "provenance": "pregate_snr",
+                 **{k: r[k] for k in ("snr_db", "dnsmos", "pass", "fail_reason")}}
+                for r in result["rows"]
+            ]
+            # Unreadable files fail OPEN here, matching _pregate_one's own
+            # exception handling -- pregate.snr is a cheap pre-filter, not
+            # the authoritative gate, so it never hard-rejects on its own
+            # uncertainty (unlike filter.acoustic's unreadable_audio reject).
+            skipped_rows = [
+                {"id": sid, "snr_db": None, "dnsmos": None, "pass": True,
+                 "fail_reason": None, "provenance": "pregate_snr"}
+                for sid in result.get("skipped_ids", [])
+            ]
+            if skipped_rows:
+                log.warning(f"{pool_name}: {len(skipped_rows)} unreadable segment(s) "
+                            f"fail-open: {[r['id'] for r in skipped_rows][:5]}")
+
+            all_rows = out_rows + skipped_rows
+            upsert_rows(conn, "pregate", all_rows, ["id"])
+            ok_ids = [r["id"] for r in all_rows if r["pass"]]
+            err_ids = [r["id"] for r in all_rows if not r["pass"]]
+            if ok_ids:
+                record_batch(conn, run_id, "pregate.snr", ok_ids, "ok", metrics=result.get("metrics"))
+            if err_ids:
+                record_batch(conn, run_id, "pregate.snr", err_ids, "error",
+                             error="snr or dnsmos below threshold")
+
+            for r in all_rows:
+                processed += 1
+                if r["pass"]:
+                    if r["snr_db"] is None:  # fail-open from exception
+                        errors += 1
+                    else:
+                        passed += 1
+                else:
+                    if r["fail_reason"] == "snr":
+                        failed_snr += 1
+                    else:
+                        failed_dnsmos += 1
+
+            if processed and processed % (batch_size * 10) < batch_size:
+                rate = processed / (time.time() - t0)
+                log.info(
+                    f"pregate.snr (gpu): {processed}/{len(rows)} ({rate:.1f}/s) — "
+                    f"passed={passed}, fail_snr={failed_snr}, "
+                    f"fail_dnsmos={failed_dnsmos}, errors={errors}"
+                )
+
+    await asyncio.gather(*(worker_loop(pool_name, handles[pool_name]) for pool_name in pool_names))
+
+    for handle in handles.values():
+        await handle.shutdown()
+
+    elapsed = time.time() - t0
+    log.info(
+        f"pregate.snr (gpu) DONE: {processed} segments, {passed} passed "
+        f"(snr_fail={failed_snr}, dnsmos_fail={failed_dnsmos}, "
+        f"errors/fail-open={errors}), {elapsed:.0f}s, run_id={run_id}"
+    )
+    return {
+        "processed": processed,
+        "passed": passed,
+        "failed_snr": failed_snr,
+        "failed_dnsmos": failed_dnsmos,
+        "errors": errors,
+        "run_id": run_id,
+    }
 
 
 async def run_pregate_snr(
@@ -1540,6 +1837,8 @@ async def run_pregate_snr(
     dnsmos_threads: int = 4,
     batch_size: int = 500,
     limit: int | None = None,
+    gpu_ids: list[int] | None = None,
+    n_gpu_workers: int = 4,
 ) -> dict:
     """Supervisor coroutine for the pregate.snr DAG node.
 
@@ -1564,6 +1863,18 @@ async def run_pregate_snr(
     running alongside other nodes under `pipe run-many` (see filter.py's
     run_filter_acoustic docstring for the rationale). Defaults to a fresh
     self-managed connect() for standalone `pipe run pregate.snr` usage.
+
+    gpu_ids (2026-07-31): if given, DNSMOS scoring runs on these CUDA devices
+    via a subprocess worker pool (PregateWorker, round-robin across gpu_ids,
+    n_gpu_workers total workers) instead of the in-process ThreadPoolExecutor
+    below -- the same subprocess-pool architecture filter.acoustic's GPU
+    offload uses (DECISIONS.md 2026-07-14 T17). Requires onnxruntime-gpu
+    installed and CUDAExecutionProvider available (pin onnxruntime-gpu==1.27.0
+    -- 1.28.0 forces a numpy bump that breaks numba/librosa's melspectrogram
+    call inside DNSMOS, see pending_task.md T14 2026-07-31 GPU port entry).
+    Omitting --gpu keeps this whole CPU path completely unchanged. Not wired
+    into `pipe run-many` (see CLAUDE.md: never interleave two GPU models on
+    one device under run-many), matching filter.acoustic's own precedent.
     """
     from pipeline.catalog.catalog import connect, upsert_rows
     from pipeline.orchestrator.journal import new_run_id, record_batch
@@ -1576,9 +1887,27 @@ async def run_pregate_snr(
     if not rows:
         return {"processed": 0, "passed": 0, "failed_snr": 0, "failed_dnsmos": 0, "errors": 0}
 
+    if gpu_ids:
+        return await _run_pregate_snr_gpu(
+            conn, rows, min_snr=min_snr, min_dnsmos=min_dnsmos,
+            gpu_ids=gpu_ids, n_gpu_workers=n_gpu_workers,
+            threads_per_worker=dnsmos_threads, batch_size=batch_size,
+        )
+
     run_id = new_run_id("pregate.snr")
     t0 = time.time()
     n_threads_actual = n_threads or min(16, (os.cpu_count() or 4) * 2)
+
+    # Cap torch's intra-op thread pool to 1 before any worker thread runs the
+    # torchaudio resample in _pregate_one(). Without this, torch.get_num_threads()
+    # defaults to os.cpu_count() and every worker thread's resample call
+    # contends for the same global intra-op pool -- the same oversubscription
+    # pattern segment.vad_cut's Silero VAD forward pass had (see that
+    # function's identical fix) and the DNSMOS session's own uncapped
+    # singleton had (see pending_task.md T14) -- just via a third, previously
+    # uncapped source. Found 2026-07-31 running pregate.snr solo at
+    # --threads 16: 579 threads spawned, near-zero throughput.
+    torch.set_num_threads(1)
 
     dnsmos_instance = None
     if min_dnsmos > 0:
@@ -1651,17 +1980,19 @@ async def run_pregate_snr(
 
 # ---------------------------------------------------------------------------
 # Subprocess entry point dispatcher
-# (only segment.diarize needs a GPU subprocess worker;
-# segment.vad_cut and pregate.snr run in-supervisor)
+# (segment.diarize always needs a GPU subprocess worker; pregate.snr's
+# optional GPU path (2026-07-31) spawns one too, only when --gpu is given --
+# its default CPU path and segment.vad_cut both run in-supervisor)
 # ---------------------------------------------------------------------------
 
 def worker_main() -> None:
     """Dispatch to the correct subprocess entry point based on --node argument.
 
-    Currently only 'diarize' is supported (the only node in this module that
-    needs a GPU subprocess worker with the JSONL stdio protocol).
-    segment.vad_cut and pregate.snr are in-supervisor and have no subprocess
-    entry point.
+    'diarize': segment.diarize's GPU subprocess worker (always subprocess).
+    'pregate': pregate.snr's optional GPU subprocess worker (2026-07-31) --
+    only spawned when run_pregate_snr() is given gpu_ids; the default CPU
+    path (ThreadPoolExecutor + _pregate_one()) has no subprocess entry point.
+    segment.vad_cut is always in-supervisor and has no subprocess entry point.
     """
     # Peek at --node before delegating so we can route without argparse conflict
     # between the dispatcher and the node-specific parsers.
@@ -1676,8 +2007,10 @@ def worker_main() -> None:
 
     if node == "diarize":
         _worker_main_diarize()
+    elif node == "pregate":
+        _worker_main_pregate()
     else:
-        print(f"Unknown --node value: {node!r}. Valid: diarize", file=sys.stderr)
+        print(f"Unknown --node value: {node!r}. Valid: diarize, pregate", file=sys.stderr)
         sys.exit(1)
 
 
