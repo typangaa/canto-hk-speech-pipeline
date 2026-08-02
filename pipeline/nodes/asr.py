@@ -481,7 +481,10 @@ async def run_asr_transcribe(
     *,
     conn=None,
     gpu_policy: str = "cap",
-    batch_size: int = 8,
+    # 2026-08-01: was 8. For qwen_asr this used to silently cap effective GPU-batch
+    # inference at 8 regardless of the model's own max_inference_batch_size (see
+    # Qwen3ASRWorker.load_model) -- measured ~2.4x slower than 64. See docs/T14_CPU_GPU_UTILIZATION.md.
+    batch_size: int = 64,
     mem_fraction: float | None = None,
     limit: int | None = None,
     prefetch: int = 2,
@@ -514,7 +517,7 @@ async def run_asr_transcribe(
     (passed through as --io-workers; sf.read and soxr both release the GIL).
     """
     from pipeline.catalog.catalog import connect, upsert_rows
-    from pipeline.orchestrator.journal import new_run_id, record_batch
+    from pipeline.orchestrator.journal import new_run_id
     from pipeline.orchestrator.pools import PoolRegistry
     from pipeline.orchestrator.resources import GpuPolicy, Sampler
     from pipeline.orchestrator.worker import spawn_worker
@@ -564,6 +567,12 @@ async def run_asr_transcribe(
         ]
         if mem_fraction is not None and device.startswith("cuda"):
             cmd += ["--mem-fraction", str(mem_fraction)]
+        if ASR_MODELS[model_key]["backend"] == "qwen_asr":
+            # Match the model's internal batch cap to the supervisor's own --batch so
+            # forward_batch() actually delivers enough items to fill it (2026-08-01 fix
+            # — see Qwen3ASRWorker.load_model's docstring comment for why this used to
+            # be silently disconnected).
+            cmd += ["--max-inference-batch", str(batch_size)]
         handle = await spawn_worker(cmd)
         await handle.wait_ready(timeout=180.0)
         handles[(model_key, device)] = handle
@@ -584,6 +593,32 @@ async def run_asr_transcribe(
     processed = 0
     errors = 0
     t0 = time.time()
+
+    # 2026-08-01 (T14): buffer DB writes across several completed GPU batches
+    # instead of upserting per-batch. upsert_rows() falls back to a slow
+    # row-by-row executemany() below UPSERT_BULK_THRESHOLD (2000, see
+    # catalog.py) -- at this node's batch_size=64, every completed GPU batch
+    # used to trigger an immediate ~2.3-2.7ms/row synchronous write. Both
+    # worker_loops share ONE asyncio event loop (single asyncio.gather), so
+    # that write blocks dispatch/read for BOTH models' pools while it runs --
+    # not just the model whose batch just finished. Same root cause already
+    # found and fixed for pregate.snr's GPU path; applying the same buffered-
+    # flush fix here instead of raising batch_size itself, since batch_size
+    # also controls GPU forward-pass batching and was already found to have
+    # no further throughput benefit past 64 (see T14 benchmark notes).
+    FLUSH_THRESHOLD = 2_000
+    pending_results: list[dict] = []
+    pending_runs: list[dict] = []
+
+    def flush_pending(force: bool = False) -> None:
+        if not force and len(pending_results) < FLUSH_THRESHOLD:
+            return
+        if pending_results:
+            upsert_rows(conn, "asr_results", pending_results, ["id", "model"])
+            pending_results.clear()
+        if pending_runs:
+            upsert_rows(conn, "task_runs", pending_runs, ["run_id", "node", "item_id"])
+            pending_runs.clear()
 
     async def worker_loop(model_key: str, device: str) -> None:
         nonlocal processed, errors
@@ -667,12 +702,22 @@ async def run_asr_transcribe(
                 log.warning(f"{model_key}@{device}: {len(skipped_rows)} unreadable segment(s): "
                             f"{[r['id'] for r in skipped_rows][:5]}")
 
-            upsert_rows(conn, "asr_results", out_rows + skipped_rows, ["id", "model"])
-            record_batch(conn, run_id, "asr.transcribe", [r["id"] for r in out_rows], "ok",
-                         metrics=result.get("metrics"))
-            if skipped_rows:
-                record_batch(conn, run_id, "asr.transcribe", [r["id"] for r in skipped_rows],
-                             "error", error="unreadable audio file")
+            # Buffered write (see flush_pending above) instead of an immediate
+            # upsert_rows()/record_batch() per GPU batch -- row shape matches
+            # journal.record_batch()'s exactly, just accumulated across calls.
+            pending_results.extend(out_rows + skipped_rows)
+            metrics = result.get("metrics")
+            pending_runs.extend(
+                {"run_id": run_id, "node": "asr.transcribe", "item_id": r["id"], "status": "ok",
+                 "started": None, "finished": None, "error": None, "metrics": metrics}
+                for r in out_rows
+            )
+            pending_runs.extend(
+                {"run_id": run_id, "node": "asr.transcribe", "item_id": r["id"], "status": "error",
+                 "started": None, "finished": None, "error": "unreadable audio file", "metrics": None}
+                for r in skipped_rows
+            )
+            flush_pending()
 
             processed += len(out_rows) + len(skipped_rows)
             errors += len(skipped_rows)
@@ -683,6 +728,7 @@ async def run_asr_transcribe(
     await asyncio.gather(*(
         worker_loop(model_key, device) for model_key, device in assignments
     ))
+    flush_pending(force=True)
 
     sampler.stop()
     await asyncio.gather(sampler_task, return_exceptions=True)
@@ -834,9 +880,10 @@ class Qwen3ASRWorker(GPUWorkerBase):
     """
 
     def __init__(self, device: str, model_key: str, *, mem_fraction: float | None = None,
-                 fp16: bool = True) -> None:
+                 fp16: bool = True, max_inference_batch_size: int = 64) -> None:
         self.model_key = model_key
         self.cfg = ASR_MODELS[model_key]
+        self.max_inference_batch_size = max_inference_batch_size
         super().__init__(device, mem_fraction=mem_fraction, fp16=fp16)
         # OpenCC converter: Simplified → Traditional HK (initialised in subprocess).
         self._cc = None
@@ -855,21 +902,28 @@ class Qwen3ASRWorker(GPUWorkerBase):
             )
             self._cc = None
 
-        log.info(f"Loading ASR model: {self.cfg['description']} on {self.device} [bfloat16]")
+        log.info(f"Loading ASR model: {self.cfg['description']} on {self.device} "
+                 f"[bfloat16, max_inference_batch_size={self.max_inference_batch_size}]")
         return Qwen3ASRModel.from_pretrained(
             self.cfg["id"],
             dtype=torch.bfloat16,
             device_map=self.device,
-            # Batched inference — matches the supervisor's --batch size so a full
-            # queued batch actually runs through the model together instead of
-            # being silently serialized internally; OOM halving in GPUWorkerBase
-            # still protects against transient spikes if this is too large.
-            # Empirically tuned 2026-07-07 on this machine (RTX 4090, 24GB): 1=2.1/s,
-            # 16=14.4/s, 32=22.1/s, 64=30.1/s, 128=34.6/s (diminishing returns past 64,
-            # measured on the shortest segments in the duration-ascending discovery
-            # queue — longer segments later in a full run will use more memory per
-            # item and run slower than this early-window number).
-            max_inference_batch_size=64,
+            # Batched inference — was HARDCODED to 64 here until 2026-08-01, silently
+            # disconnected from the supervisor's --batch (which only controls how many
+            # items reach forward_batch() per call, see run_asr_transcribe/worker_main).
+            # With supervisor --batch below this value, forward_batch() never delivers
+            # enough items to fill this cap, so the model runs under-batched regardless
+            # of what this constant says (the actual CLAUDE.md gotcha: default --batch=8
+            # costs ~2.4x throughput vs 64, because 8 < 64, not because 64 itself is
+            # special). Now threaded through from worker_main's --max-inference-batch,
+            # which run_asr_transcribe sets to match batch_size — OOM halving in
+            # GPUWorkerBase still protects against transient spikes if this is too large.
+            # Original empirical tuning, 2026-07-07 (RTX 4090, 24GB), varying this same
+            # constant directly: 1=2.1/s, 16=14.4/s, 32=22.1/s, 64=30.1/s, 128=34.6/s
+            # (diminishing returns past 64, measured on the shortest segments in the
+            # duration-ascending discovery queue — longer segments later in a full run
+            # use more memory per item and may run slower than this early-window number).
+            max_inference_batch_size=self.max_inference_batch_size,
         )
 
     def forward_batch(self, items: list[np.ndarray]) -> list[dict]:
@@ -1064,6 +1118,8 @@ def worker_main() -> None:
     ap.add_argument("--model-key", required=True, choices=list(ASR_MODELS.keys()))
     ap.add_argument("--mem-fraction", type=float, default=None)
     ap.add_argument("--io-workers", type=int, default=16)
+    ap.add_argument("--max-inference-batch", type=int, default=64,
+                     help="qwen_asr backend only: model-internal batch cap, see Qwen3ASRWorker")
     args = ap.parse_args()
 
     logging.basicConfig(level=logging.INFO, stream=sys.stderr,
@@ -1071,7 +1127,10 @@ def worker_main() -> None:
 
     backend = ASR_MODELS[args.model_key]["backend"]
     worker_cls = WORKER_CLASSES[backend]
-    worker = worker_cls(args.device, args.model_key, mem_fraction=args.mem_fraction)
+    worker_kwargs = {"mem_fraction": args.mem_fraction}
+    if backend == "qwen_asr":
+        worker_kwargs["max_inference_batch_size"] = args.max_inference_batch
+    worker = worker_cls(args.device, args.model_key, **worker_kwargs)
 
     def emit(msg: dict) -> None:
         # Called from the main thread only (before the pipeline threads start,

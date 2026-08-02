@@ -1234,7 +1234,7 @@ async def run_segment_vad_cut(
     # Without this, torch.get_num_threads() defaults to os.cpu_count() and
     # every worker thread's forward pass contends for the same global
     # intra-op pool -- the same oversubscription pattern pregate.snr's
-    # uncapped DNSMOS session had (see pending_task.md T14), just via torch's
+    # uncapped DNSMOS session had (see docs/T14_CPU_GPU_UTILIZATION.md), just via torch's
     # global pool instead of N independent onnxruntime sessions.
     torch.set_num_threads(1)
 
@@ -1835,7 +1835,12 @@ async def run_pregate_snr(
     min_dnsmos: float = DEFAULT_MIN_DNSMOS,
     n_threads: int | None = None,
     dnsmos_threads: int = 4,
-    batch_size: int = 500,
+    # Must stay >= catalog.py's UPSERT_BULK_THRESHOLD (2000): below it, upsert_rows()
+    # falls back to row-by-row executemany(), measured at ~2.3ms/row vs ~0.01ms/row
+    # for the bulk path (2026-08-01) -- on the GPU path this write runs inline in the
+    # asyncio worker_loop, so a sub-threshold batch_size freezes every pool's dispatch
+    # for the full write duration, not just the writing pool's.
+    batch_size: int = 2000,
     limit: int | None = None,
     gpu_ids: list[int] | None = None,
     n_gpu_workers: int = 4,
@@ -1871,7 +1876,7 @@ async def run_pregate_snr(
     offload uses (DECISIONS.md 2026-07-14 T17). Requires onnxruntime-gpu
     installed and CUDAExecutionProvider available (pin onnxruntime-gpu==1.27.0
     -- 1.28.0 forces a numpy bump that breaks numba/librosa's melspectrogram
-    call inside DNSMOS, see pending_task.md T14 2026-07-31 GPU port entry).
+    call inside DNSMOS, see docs/T14_CPU_GPU_UTILIZATION.md).
     Omitting --gpu keeps this whole CPU path completely unchanged. Not wired
     into `pipe run-many` (see CLAUDE.md: never interleave two GPU models on
     one device under run-many), matching filter.acoustic's own precedent.
@@ -1904,7 +1909,7 @@ async def run_pregate_snr(
     # contends for the same global intra-op pool -- the same oversubscription
     # pattern segment.vad_cut's Silero VAD forward pass had (see that
     # function's identical fix) and the DNSMOS session's own uncapped
-    # singleton had (see pending_task.md T14) -- just via a third, previously
+    # singleton had (see docs/T14_CPU_GPU_UTILIZATION.md) -- just via a third, previously
     # uncapped source. Found 2026-07-31 running pregate.snr solo at
     # --threads 16: 579 threads spawned, near-zero throughput.
     torch.set_num_threads(1)

@@ -20,7 +20,7 @@ Per-node detail beyond the one-liners here is in each node file's module docstri
 | `ingest.download` | `sources/*.yaml` | staging JSON | yt-dlp/RSS, native container, zero transcode; holds no DB writer |
 | `ingest.commit` | staging JSON | `raw_files` | only `ingest.*` step that opens the DuckDB writer |
 | `ingest.probe` | `raw_files` | `raw_probe` | ffprobe metadata + L/R stereo correlation |
-| `lang_screen.auto` | `raw_files` | `labels_lang` | raw-level Mandarin-vs-Cantonese pre-filter, runs **before** diarize |
+| `lang_screen.auto` | `raw_files` | `lang_screen` | raw-level Mandarin-vs-Cantonese pre-filter, runs **before** diarize (not `labels_lang` — that's `label.suite`'s per-segment audio lang-id) |
 | `segment.diarize` | `raw_files` | `diarization_turns`, `raw_segments` | pyannote 3.1, sidecar-reuse-first |
 | `segment.vad_cut` | `diarization_turns` | `segments` | Silero VAD within each turn → single-speaker 3–20s 48kHz FLAC |
 | `pregate.snr` | `segments` | `pregate` | fast SNR/DNSMOS pre-gate before spending ASR GPU time |
@@ -36,6 +36,7 @@ Per-node detail beyond the one-liners here is in each node file's module docstri
 | `speaker.embed` | `segments` | `speaker_embeddings` | ECAPA-TDNN d-vector, sidecar-`.npy`-reuse-first |
 | `speaker.cluster` | `speaker_embeddings`+`segment_turns`+`pregate` | `speakers` | Two-stage clustering (within-recording group → global cross-source link), whole-scope recompute. **Two calibrated thresholds, not one** (T40): Stage 1b compares segments, Stage 2 compares pooled group centroids — different spaces, different curves, so `speaker_calibration.json` v2 carries `stage1_split_cosine` + `stage2_merge_cosine` separately. Cannot-link binds **only path-1a (real diarization tag) groups** — a 1b split is clustering output, not evidence of two people, and constraining it made the split permanent. Re-measure with `python -m pipeline.tools.speaker_calibration_probe`; see `docs/SPEAKER_RECLUSTER_PLAN.md` (§3 superseded) + `DECISIONS.md` 2026-07-26 |
 | `speaker.turns` | `segments` + legacy `_segments.jsonl` sidecars | `segment_turns`, `recording_turns_scan` | T39 Phase 1: backfills `segments.recording_key`/`raw_id`, imports real `SPEAKER_NN` diarization tags; see `docs/SPEAKER_RECLUSTER_PLAN.md` |
+| `speaker.gender` | `speakers` | `speaker_gender` | T44 (2026-07-29): per-**speaker** (not per-segment) gender classification, audeering wav2vec2 age-gender model (GPU). Own table, not a `speakers` column, since `speaker.cluster` rewrites `speakers` wholesale every recompute; `manifest.py` LEFT JOINs it in |
 | `tier.assign` | `asr_agreement`+`filters` | `tiers` | verification-confidence tier — see "Two tier axes" |
 | `quality_tier.assign` | `tiers`+`filters`+`labels_*` | `quality_tiers` | A/B acoustic-cleanliness tier, gold+auto_gold scope only |
 | `calibrate.sample` | `asr_agreement`+`filters`+`tiers` | `calibration_review` | queues a random sample for human review |

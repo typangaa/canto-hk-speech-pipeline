@@ -500,7 +500,10 @@ async def _run_many_adapt_speaker_cluster(args: argparse.Namespace, conn) -> dic
 
 async def _run_many_adapt_speaker_gender(args: argparse.Namespace, conn) -> dict:
     from pipeline.nodes.speaker_gender import run_speaker_gender
-    return await run_speaker_gender(conn=conn, device=args.device, limit=args.limit)
+    return await run_speaker_gender(
+        conn=conn, device=args.device, gpu_batch_size=args.gpu_batch,
+        decode_workers=args.decode_workers, limit=args.limit,
+    )
 
 
 def _dedup_scan_kwargs(args: argparse.Namespace, sources: list[str] | None) -> dict:
@@ -1099,7 +1102,10 @@ def cmd_run_speaker_gender(args: argparse.Namespace) -> int:
     from pipeline.nodes.speaker_gender import run_speaker_gender
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    result = asyncio.run(run_speaker_gender(device=args.device, limit=args.limit))
+    result = asyncio.run(run_speaker_gender(
+        device=args.device, gpu_batch_size=args.gpu_batch,
+        decode_workers=args.decode_workers, limit=args.limit,
+    ))
     print(f"\nDone: {result}")
     return 0
 
@@ -1394,7 +1400,10 @@ def main() -> int:
     p_run_pregate.add_argument("--gpu-workers", type=int, default=4,
                                 help="number of GPU worker subprocesses, round-robinned across --gpu's device ids "
                                      "(default: 4, mirrors filter.acoustic's --workers)")
-    p_run_pregate.add_argument("--batch", type=int, default=500)
+    p_run_pregate.add_argument("--batch", type=int, default=2000,
+                                help="rows per catalog-commit batch (default: 2000, must stay >= "
+                                     "catalog.py's UPSERT_BULK_THRESHOLD or every commit falls back to a "
+                                     "~230x slower row-by-row executemany() write, see pending_task.md T14)")
     p_run_pregate.add_argument("--limit", type=int, default=None)
     p_run_pregate.set_defaults(func=cmd_run_pregate_snr)
     p_run_rawflac = run_sub.add_parser("raw.flac", help="P5-B: transcode raw WAV backlog to lossless FLAC (CPU+IO); --delete-verified reclaims space for already-verified transcodes")
@@ -1439,7 +1448,11 @@ def main() -> int:
     p_run_asr.add_argument("--devices", default="cuda:0,cuda:1",
                             help="comma-separated device list, one worker per (model,device) pair")
     p_run_asr.add_argument("--gpu-policy", default="cap", choices=["yield", "cap", "exempt"])
-    p_run_asr.add_argument("--batch", type=int, default=8)
+    p_run_asr.add_argument("--batch", type=int, default=64,
+                            help="items per worker task, and (qwen_asr backend only) the model's "
+                                 "internal inference-batch cap it's matched to -- was 8, which for "
+                                 "qwen3_asr measured ~2.4x slower than 64 (2026-08-01: 96/128 gave no "
+                                 "further gain over 64, within noise, see pending_task.md T14)")
     p_run_asr.add_argument("--mem-fraction", type=float, default=None)
     p_run_asr.add_argument("--limit", type=int, default=None)
     p_run_asr.add_argument("--prefetch", type=int, default=2,
@@ -1524,6 +1537,10 @@ def main() -> int:
     p_run_spk_gender = run_sub.add_parser("speaker.gender", help="T44: per-speaker gender classification (audeering wav2vec2 age-gender model, GPU), anti-join discovery")
     p_run_spk_gender.add_argument("--device", default="cuda:0",
                                    help="torch device for the gender model (default: cuda:0)")
+    p_run_spk_gender.add_argument("--gpu-batch", type=int, default=16,
+                                   help="decoded clips padded together into one GPU forward call (default: 16)")
+    p_run_spk_gender.add_argument("--decode-workers", type=int, default=8,
+                                   help="thread-pool size for parallel audio decode (default: 8)")
     p_run_spk_gender.add_argument("--limit", type=int, default=None,
                                    help="SMOKE TEST ONLY: cap candidate (speaker,segment) rows loaded "
                                         "before grouping -- may under-sample some speakers")

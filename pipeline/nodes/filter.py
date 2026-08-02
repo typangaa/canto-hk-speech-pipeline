@@ -457,6 +457,16 @@ async def run_filter_acoustic(
     conn=None,
     n_workers: int = 4,
     threads_per_worker: int = 4,
+    # TODO(2026-08-01): batch_size=8 is far below catalog.py's UPSERT_BULK_THRESHOLD
+    # (2000) -- upsert_rows()/record_batch() in worker_loop below run inline on the
+    # asyncio event loop, and at N=8 that write measured ~46ms vs ~45ms at N=2000+
+    # (i.e. no faster in absolute terms, but at 8 rows/batch it fires ~15x/s at this
+    # node's throughput, which the same 2026-08-01 investigation estimated could
+    # freeze the single event loop thread ~69% of wall-clock -- a strong candidate
+    # explanation for T17's "8->16 workers, no throughput gain" finding, unverified
+    # end-to-end. Not changed here (pregate.snr's identical pattern got the batch_size
+    # bump instead, see run_pregate_snr) -- re-benchmark this node's own throughput
+    # before changing its default. See docs/T14_CPU_GPU_UTILIZATION.md.
     batch_size: int = 8,
     limit: int | None = None,
     gpu_ids: list[int] | None = None,

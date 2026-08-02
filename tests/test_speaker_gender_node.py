@@ -122,9 +122,10 @@ class _FakeModelHead:
 
     def __init__(self, device):
         self.device = device
+        self._torch = None  # _infer_with_oom_halving only touches this on a real OOM
 
-    def predict(self, signal):
-        return 30.0, 0.9, 0.05, 0.05  # age_years, p_female, p_male, p_child
+    def predict_batch(self, signals):
+        return [(30.0, 0.9, 0.05, 0.05) for _ in signals]  # age_years, p_female, p_male, p_child
 
 
 @pytest.fixture(autouse=True)

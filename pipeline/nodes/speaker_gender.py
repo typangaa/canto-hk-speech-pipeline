@@ -39,6 +39,20 @@ Sampling
 --------
 Up to SAMPLES_PER_SPEAKER segments per speaker_id (longest-duration first, more signal per
 clip), probabilities averaged across samples before the argmax/threshold decision below.
+
+Throughput (2026-08-02 optimization)
+-------------------------------------
+The original implementation ran one decode + one GPU forward call per (speaker, sample) --
+batch=1 on a 24-layer transformer is dominated by per-call kernel-launch/Python overhead, not
+compute, so the GPU sat mostly idle (~12 speakers/s on an RTX 4090). Now: decoded clips are
+padded and batched (GPU_BATCH_SIZE at a time) into one forward call via
+`Wav2Vec2Processor(..., padding=True)` + an `attention_mask`-aware masked mean pool (padded
+frames must not leak into the pooled representation -- see `AgeGenderModel.forward`), decode
+itself is parallelized across a small thread pool (I/O + resample bound, independent of the
+GPU), and inference runs under fp16 autocast on CUDA. OOM backs off via the same
+recursive-halving pattern as `pipeline/workers/gpu_base.py`'s `infer_with_oom_halving`
+(duplicated here in miniature rather than inheriting `GPUWorkerBase`, to keep this module's
+lazy torch-free-at-import-time property -- see `_ModelHead`'s docstring).
 """
 
 from __future__ import annotations
@@ -53,6 +67,15 @@ log = logging.getLogger(__name__)
 MODEL_NAME = "audeering/wav2vec2-large-robust-24-ft-age-gender"
 SAMPLE_RATE = 16_000
 SAMPLES_PER_SPEAKER = 3
+
+# GPU forward batch size (decoded clips padded together into one call) and decode thread-pool
+# size. Measured on an uncontended RTX 4090 (2026-08-02): batch=16 peaks at ~80 samples/s
+# (~1.7x batch=1's ~47/s); batch=32/64 are SLOWER (68/s, 53/s) because this corpus's clip
+# durations are wide-spread (3-20s, hard constraint 5) so bigger batches waste more compute
+# padding short clips out to the batch's longest member. Don't raise this without re-measuring
+# on real data. infer_with_oom_halving backs off automatically under memory pressure regardless.
+GPU_BATCH_SIZE = 16
+DECODE_WORKERS = 8
 
 # Owner-provisional (2026-07-30), not yet calibrated against Cantonese ground truth -- see
 # module docstring caveat. A speaker whose averaged prediction doesn't clear this confidence
@@ -81,7 +104,9 @@ def discover(conn) -> list[tuple]:
 
 class _ModelHead:
     """Lazy import wrapper -- torch/transformers only loaded when the node actually runs,
-    not at module import time (keeps `pipe --help` and unrelated CLI paths torch-free)."""
+    not at module import time (keeps `pipe --help` and unrelated CLI paths torch-free). Not a
+    `GPUWorkerBase` subclass for the same reason: that base class's module imports torch at
+    the top level, which would defeat the lazy-import property if inherited here."""
 
     def __init__(self, device: str):
         import torch
@@ -113,27 +138,65 @@ class _ModelHead:
                 self.gender = ModelHead(config, 3)
                 self.init_weights()
 
-            def forward(self, input_values):
-                hidden = self.wav2vec2(input_values)[0]
-                hidden = torch.mean(hidden, dim=1)
+            def forward(self, input_values, attention_mask=None):
+                hidden = self.wav2vec2(input_values, attention_mask=attention_mask)[0]
+                if attention_mask is not None:
+                    # Padded frames must not leak into the mean-pooled representation --
+                    # _get_feature_vector_attention_mask downsamples the sample-level mask
+                    # to match the conv-feature-extractor's output time dimension.
+                    frame_mask = self.wav2vec2._get_feature_vector_attention_mask(
+                        hidden.shape[1], attention_mask
+                    ).unsqueeze(-1).to(hidden.dtype)
+                    hidden = (hidden * frame_mask).sum(dim=1) / frame_mask.sum(dim=1).clamp(min=1e-9)
+                else:
+                    hidden = torch.mean(hidden, dim=1)
                 return hidden, self.age(hidden), torch.softmax(self.gender(hidden), dim=1)
 
         self._torch = torch
         self.device = device
+        self.use_fp16 = device.startswith("cuda")
         self.processor = Wav2Vec2Processor.from_pretrained(MODEL_NAME)
-        self.model = AgeGenderModel.from_pretrained(MODEL_NAME).to(device).eval()
+        model = AgeGenderModel.from_pretrained(MODEL_NAME).to(device).eval()
+        self.model = model.half() if self.use_fp16 else model
 
-    def predict(self, signal: np.ndarray) -> tuple[float, float, float, float]:
-        """signal: 1-D float32 array at SAMPLE_RATE. Returns (age_years, p_female, p_male,
-        p_child)."""
+    def predict_batch(self, signals: list[np.ndarray]) -> list[tuple[float, float, float, float]]:
+        """signals: list of 1-D float32 arrays at SAMPLE_RATE, padded together and scored in
+        one forward call. Returns one (age_years, p_female, p_male, p_child) tuple per input,
+        same order."""
         torch = self._torch
-        y = self.processor(signal, sampling_rate=SAMPLE_RATE)["input_values"][0]
-        y = torch.from_numpy(np.asarray(y, dtype=np.float32)).reshape(1, -1).to(self.device)
+        enc = self.processor(signals, sampling_rate=SAMPLE_RATE, padding=True, return_tensors="np")
+        dtype = torch.float16 if self.use_fp16 else torch.float32
+        input_values = torch.from_numpy(np.asarray(enc["input_values"], dtype=np.float32))
+        input_values = input_values.to(self.device, dtype=dtype)
+        attention_mask = torch.from_numpy(np.asarray(enc["attention_mask"], dtype=np.int64)).to(self.device)
         with torch.no_grad():
-            _, age, gender = self.model(y)
-        age_years = float(age.cpu().numpy()[0, 0]) * 100.0
-        p_female, p_male, p_child = (float(v) for v in gender.cpu().numpy()[0])
-        return age_years, p_female, p_male, p_child
+            _, age, gender = self.model(input_values, attention_mask=attention_mask)
+        age_years = (age.float().cpu().numpy()[:, 0] * 100.0).tolist()
+        gender_np = gender.float().cpu().numpy()
+        return [
+            (age_years[i], float(gender_np[i, 0]), float(gender_np[i, 1]), float(gender_np[i, 2]))
+            for i in range(len(signals))
+        ]
+
+
+def _infer_with_oom_halving(head: _ModelHead, signals: list[np.ndarray]) -> list[tuple]:
+    """Same recursive-halving OOM backoff as pipeline/workers/gpu_base.py's
+    infer_with_oom_halving -- a transient co-running-job memory spike backs off to smaller
+    batches instead of crashing the whole run."""
+    torch = head._torch
+    try:
+        return head.predict_batch(signals)
+    except torch.cuda.OutOfMemoryError:
+        torch.cuda.empty_cache()
+        if len(signals) == 1:
+            log.warning("speaker.gender: OOM on single clip -- retrying after cache clear")
+            return head.predict_batch(signals)
+        mid = len(signals) // 2
+        log.warning(f"speaker.gender: OOM on batch of {len(signals)} -- splitting")
+        return (
+            _infer_with_oom_halving(head, signals[:mid])
+            + _infer_with_oom_halving(head, signals[mid:])
+        )
 
 
 def _decide_gender(p_female: float, p_male: float, p_child: float) -> str:
@@ -148,16 +211,25 @@ async def run_speaker_gender(
     conn=None,
     device: str = "cuda:0",
     batch_size: int = 2_000,
+    gpu_batch_size: int = GPU_BATCH_SIZE,
+    decode_workers: int = DECODE_WORKERS,
     limit: int | None = None,
 ) -> dict:
     """conn: optional pre-opened DuckDB connection (or cursor) -- pass one when running
     alongside other nodes under `pipe run-many`. Defaults to a fresh self-managed connect()
     for standalone `pipe run speaker.gender` usage.
 
+    gpu_batch_size: decoded clips padded together into one GPU forward call (batch=1 forwards
+    are dominated by per-call overhead on this 24-layer transformer, not compute).
+    decode_workers: thread-pool size for parallel audio decode within each GPU batch (decode
+    is I/O + resample bound, independent of the GPU).
+
     limit is a SMOKE-TEST FLAG: it truncates the (speaker_id, segment) candidate rows before
     grouping by speaker, so a small limit may under-sample some speakers below
     SAMPLES_PER_SPEAKER -- fine for a smoke test, never used for a real corpus-wide run.
     """
+    from concurrent.futures import ThreadPoolExecutor
+
     from pipeline.audio.bus import decode
     from pipeline.catalog.catalog import connect, upsert_rows
     from pipeline.orchestrator.journal import new_run_id, record_batch
@@ -182,44 +254,70 @@ async def run_speaker_gender(
     run_id = new_run_id("speaker.gender")
     t0 = time.time()
 
+    flat = [
+        (speaker_id, audio_path)
+        for speaker_id, samples in by_speaker.items()
+        for _seg_id, audio_path, _duration_sec in samples
+    ]
+    acc = {sid: {"ages": [], "females": [], "males": [], "children": []} for sid in by_speaker}
+
+    with ThreadPoolExecutor(max_workers=decode_workers) as pool:
+        for chunk_start in range(0, len(flat), gpu_batch_size):
+            chunk = flat[chunk_start:chunk_start + gpu_batch_size]
+            futures = [pool.submit(decode, audio_path, SAMPLE_RATE, mono=True) for _, audio_path in chunk]
+            kept_speaker_ids: list[str] = []
+            signals: list[np.ndarray] = []
+            for (speaker_id, audio_path), fut in zip(chunk, futures):
+                try:
+                    signal = fut.result()
+                except Exception:
+                    log.exception(f"speaker.gender: decode failed for {audio_path}")
+                    continue
+                if signal is None or signal.size == 0:
+                    continue
+                kept_speaker_ids.append(speaker_id)
+                signals.append(signal)
+
+            if not signals:
+                continue
+
+            try:
+                preds = _infer_with_oom_halving(head, signals)
+            except Exception:
+                log.exception(f"speaker.gender: inference failed for a batch of {len(signals)} clips")
+                continue
+
+            for speaker_id, (age_years, p_female, p_male, p_child) in zip(kept_speaker_ids, preds):
+                a = acc[speaker_id]
+                a["ages"].append(age_years)
+                a["females"].append(p_female)
+                a["males"].append(p_male)
+                a["children"].append(p_child)
+
+            done = chunk_start + len(chunk)
+            if done // 2000 > chunk_start // 2000 or done >= len(flat):
+                log.info(f"speaker.gender: processed {min(done, len(flat))}/{len(flat)} clip samples ...")
+
     out_rows = []
     errors = 0
-    speaker_ids = list(by_speaker.keys())
-    for i, speaker_id in enumerate(speaker_ids):
-        samples = by_speaker[speaker_id]
-        ages, females, males, children = [], [], [], []
-        for _seg_id, audio_path, _duration_sec in samples:
-            signal = decode(audio_path, SAMPLE_RATE, mono=True)
-            if signal is None or signal.size == 0:
-                continue
-            try:
-                age_years, p_female, p_male, p_child = head.predict(signal)
-            except Exception:
-                log.exception(f"speaker.gender: inference failed for {audio_path}")
-                continue
-            ages.append(age_years)
-            females.append(p_female)
-            males.append(p_male)
-            children.append(p_child)
-
-        if not females:
+    for speaker_id in by_speaker:
+        a = acc[speaker_id]
+        if not a["females"]:
             errors += 1
             continue
-
-        p_female, p_male, p_child = float(np.mean(females)), float(np.mean(males)), float(np.mean(children))
+        p_female, p_male, p_child = (
+            float(np.mean(a["females"])), float(np.mean(a["males"])), float(np.mean(a["children"]))
+        )
         out_rows.append({
             "speaker_id": speaker_id,
             "gender": _decide_gender(p_female, p_male, p_child),
             "female_prob": p_female,
             "male_prob": p_male,
             "child_prob": p_child,
-            "age_estimate": float(np.mean(ages)),
-            "n_segments_sampled": len(females),
+            "age_estimate": float(np.mean(a["ages"])),
+            "n_segments_sampled": len(a["females"]),
             "provenance": "speaker_gender_node",
         })
-
-        if (i + 1) % 500 == 0 or i == len(speaker_ids) - 1:
-            log.info(f"speaker.gender: classified {i + 1}/{len(speaker_ids)} speakers ...")
 
     for i in range(0, len(out_rows), batch_size):
         batch = out_rows[i:i + batch_size]

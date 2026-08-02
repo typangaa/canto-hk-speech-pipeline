@@ -105,8 +105,11 @@ confidence (`gold`/`auto_gold`/`silver`/`bronze`/`excluded`); `quality_tiers`/
 `quality_tier.assign` is A/B acoustic cleanliness. Never conflate them — details in the
 `corpus-pipeline` skill.
 
-**`asr.transcribe` with `qwen3_asr` needs `--batch 64`.** The CLI default of 8 costs ~2.4×
-throughput.
+**`asr.transcribe`'s `--batch` default was fixed to 64 (2026-08-01)** — used to default to 8,
+which for `qwen3_asr` cost ~2.4× throughput (the model's own internal batch cap was hardcoded
+to 64 in `Qwen3ASRWorker`, completely disconnected from `--batch`, so a sub-64 `--batch` starved
+it regardless). 96/128 measured no further gain over 64 on this GPU (within noise). If you ever
+see `--batch 8` explicitly passed anywhere for this node, it's stale advice — remove it.
 
 **Never interleave two different GPU models on one device** under `pipe run-many` — the
 per-device semaphore isn't fair-shared and one model starves outright.
