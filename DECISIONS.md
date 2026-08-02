@@ -3250,3 +3250,61 @@ the corpus with a less extreme (but still wrong) cosine score if they landed in 
 smaller/tighter cluster — not searched for.
 
 **Depends on**: [[T41]] (closed), [[T45]] (fix shipped).
+
+## 2026-08-02 — T46: `canto-hk-g2p` 2.4.2 → 2.6.0, PyPI packaging bug found+fixed, corpus-wide g2p reprocess
+
+**Trigger**: owner asked whether the pipeline was on the latest g2p version. Installed was
+2.4.2 (T36); upstream `~/Documents/canto-g2p` had since tagged v2.5.0 and v2.6.0 (both
+2026-07-30, three sessions ago, never installed into this pipeline's `.venv`).
+
+**Upstream changes** (`~/Documents/canto-g2p`, HEAD `72eec5e` == tag `v2.6.0`):
+- v2.5.0: `on9` romanized-slang alias → 戇鳩 (`ngong6 gau1`, was literal "on" + cardinal
+  "nine"); 姓氏+"sir" 稱呼變調 (黃sir → `wong2 sir`, full 14-surname reference table).
+- v2.6.0: AA哋 reduplicated-adjective tone sandhi (黃黃哋 → `wong4 wong2 dei2`, was
+  `wong4 wong4 dei6`); whitelisted reduplicated-classifier "every X" tone sandhi
+  (個個/日日/人人/... → tone-2 second copy, e.g. 個個 → `go3 go2`, was `go3 go3`).
+
+**Bug found during verification, not pre-existing knowledge**: built the v2.6.0 wheel
+locally (`maturin build --release`) and a smoke test showed the AA哋 fix working but
+BOTH v2.5.0's `on9` alias AND v2.6.0's classifier-reduplication sandhi silently not firing
+— `個個人都去` still `go3 go3 ...`, `on9啦你` still `on gau2 laa1 nei5`. Root cause:
+`pyproject.toml`'s `[tool.maturin] include` list (used by both local builds and the
+`release.yml` GitHub Action) was never updated when `data/classifier_words.bin` and
+`data/romanized_slang.bin` were added as new sidecars — both files exist on disk and are
+gitignored-but-required, exactly the gap the existing include list was written to close for
+the other `.bin` files, just missed for these two. **Verified this is not just a local
+build artifact**: installed the actual published `canto-hk-g2p==2.6.0` from PyPI into a
+throwaway env and reproduced the identical silent-no-op — the public release has been
+missing 2 of its own advertised v2.5.0/v2.6.0 features since 2026-07-30.
+
+**Fix**: added both paths to `pyproject.toml`'s include list (commit in `~/Documents/canto-g2p`,
+not yet re-tagged/re-published to PyPI — that's a separate owner call, flagged below).
+Rebuilt the wheel, verified all four new-feature cases resolve correctly, plus 悶悶哋 (AA哋
+family) and 人人 (classifier family) as additional spot-checks.
+
+**Install**: same wheel-build-then-force-reinstall mechanism as T36 —
+`maturin build --release -m Cargo.toml` → `canto_hk_g2p-2.6.0-cp38-abi3-manylinux_2_34_x86_64.whl`,
+`uv pip install <wheel> --force-reinstall`. Verified `canto_hk_g2p.__version__ == "2.6.0"`.
+
+**Reprocess**: `UPDATE g2p SET provenance='g2p_node_stale_v2.4.2' WHERE provenance='g2p_node'`
+retagged 1,161,729 rows; `pipe run g2p` reconverted 1,114,200 in 325s (~3,429/s), 1,114,174
+accepted (100.0%, `run_id=g2p_3495dc9f7cdd`). The remaining 47,529 retagged-but-not-reconverted
+rows all have `filters.pass = FALSE` — correctly out of this node's discovery scope, same
+shape as T36's leftover-28. `manifest.build`/`manifest.export`/`report.build` re-run —
+**916,589 entries / 2,029.1h / 11,413 speakers, unchanged** from the pre-upgrade baseline
+(gold=182, auto_gold=357,018, silver=274,763, bronze=284,626) — expected, same as T32/T36:
+this class of g2p fix changes jyutping text content, not `valid_fraction`-gate eligibility.
+`report.build`: 10/10 acceptance criteria PASS, overall=READY.
+
+**Verify**: `pipe catalog verify` 17/17 PASS both before and after. Full `pytest` suite 677
+passed / 1 pre-existing unrelated flake deselected (`test_manifest_build_matches_expected_corpus_totals`
+stale baseline, tracked separately). `tests/test_g2p_node.py` 27/27. Spot-checked the live
+corpus post-reprocess: 12,525 segments now contain `go3 go2` (個個), 1,432 contain
+`jat6 jat2` (日日), 703 contain `jan4 jan2` (人人) — real volume, not an edge case.
+
+**Open follow-up (owner call, not done here)**: PyPI still serves the broken v2.6.0 wheel.
+Re-tagging as v2.6.1 and republishing is a public-facing action (affects any other consumer
+of the package) — deliberately not done automatically in this session; flagged for the owner
+to action via the `release.yml` workflow when convenient.
+
+**Depends on**: [[T32]], [[T36]] (same reprocess precedent).
