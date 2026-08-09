@@ -129,3 +129,17 @@ surfaces much later as an opaque `ParserException`.
 **`filter.text` / `filter.decide` / `tier.assign` discovery is bare row-existence**, so
 segments filtered or tiered before a later ASR model improved their agreement are not
 automatically re-evaluated. Known limitation, not yet fixed.
+
+**`ingest.download --source youtube --cookies-from-browser chrome` hits a YouTube bot-check
+wall that looks like a cumulative penalty against the cookie identity itself**, not per-channel
+or per-session — 4 separate attempts (2026-08-03 through 08-08) each triggered faster than the
+last (35min → ~2min), regardless of channel order or whether another session ran concurrently.
+Never retry without a genuine multi-day gap since the last wall; see `pending_task.md` T47 for
+the full timeline and a manual staging-recovery recipe for files downloaded but killed
+mid-channel (`append_staged_rows()` only fires once per channel, after its subprocess returns).
+
+**`sources/*.yaml` files mix a top-level entries list with a trailing top-level
+`download_config:` dict** — `_load_entries()` in `ingest_download.py` parses only the content
+*before* that marker. Moving/reordering entries past it (e.g. to reprioritize which channels
+get processed first) silently truncates parsing to a fraction of the real entry count with no
+error. Verify `total entries` count before/after any reorder edit.

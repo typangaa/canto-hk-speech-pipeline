@@ -21,6 +21,136 @@ via manifest.export)
 
 ## 🔵 Ongoing — owner-paced, not a blocker
 
+### T47. Diverse-source YouTube ingest — background download running
+- **2026-08-03**: the 20 evaluate-status diverse-domain channels added 2026-07-31
+  (edu/medical/legal/culture/children/elderly + classic HK film/drama, `sources/youtube_channels.yaml`)
+  carried "UNVERIFIED URL" notes and 3 of them (活現香港, SAGE, HK Public Libraries) had
+  dead `@handle` URLs (404). Verified all 20 via yt-dlp channel-resolution checks; repointed
+  the 3 dead handles to their `/channel/UC.../` ids (found via `ytsearch`); also fixed one
+  unrelated stale handle discovered in the same pass (`RTHK 新聞頻道`'s `@rthkhongkong` had
+  itself been retired since 2026-07-19 per CLAUDE.md's own note — repointed to `@RTHK`).
+- The long-running `ingest.download` process (PID 294345, running since 2026-07-30, no
+  `--source` filter) loaded its `youtube` entries list before these fixes landed and will
+  never pick them up (entries are read once at process start, not re-scanned). Launched a
+  second, independent `pipe run ingest.download --source youtube --cookies-from-browser
+  chrome` (PID 1244594, log `metadata/logs/ingest_download_diverse_20260803.log`) — safe to
+  run concurrently per the node's own docstring (download phase never opens the DuckDB
+  writer; dedups via `KNOWN_IDS_SNAPSHOT` + append-only `STAGING_FILE`).
+- **Update 2026-08-03 17:45 — hit a YouTube bot-check wall, second process killed.** The
+  second process (PID 1244594) started failing almost every channel with "Sign in to
+  confirm you're not a bot" (2489/3501 log lines) despite `--cookies-from-browser chrome` —
+  0 new rows staged. The pre-existing long-running process (PID 294345) also appears to have
+  stalled the same way: its current yt-dlp child (明報/mingpao channel) has been running 22h+
+  straight, and no new raw file has landed anywhere since 13:29 today (~4.5h before this
+  note) — consistent with the identical block, not a coincidence. This matches the prior
+  2026-07-09 TVB incident (see this file's `@RTHK` neighbor entry / that channel's own notes:
+  "YouTube rate-limited session after 2751 errors, re-activate after 24h cooldown") — same
+  failure mode, same remedy (wait it out, don't hammer retries into it).
+  **Killed PID 1244594 and its orphaned yt-dlp child** (1244639) since it was pure wasted
+  load — no output, only more failed requests extending the block. **Left PID 294345 running**
+  (pre-existing, not mine to kill without asking) but its mingpao subprocess is very likely
+  stuck retrying a large batch of bot-checked videos and producing nothing.
+- **Update 2026-08-06 — confirmed self-recovery, root cause pinned down to concurrency
+  itself.** PID 294345 self-recovered exactly per the 2026-07-09 precedent, no intervention
+  needed: 7→21→38→97 new raw files/day 08-03→08-06. Ran `pipe run ingest.commit` (90 rows
+  landed in `raw_files`, staging archived). Since PID 294345's entries list was loaded
+  2026-07-30 — *before* the 20 diverse channels even existed in the YAML — it will **never**
+  reach them no matter how long it runs (not just "stale fixes", the channels are absent from
+  its in-memory list entirely). Launched a second `--source youtube --cookies-from-browser
+  chrome` process (PID 1745544) to pick them up. It ran clean for ~24 min (RTHK channel,
+  39 files landed, zero errors) — then started throwing "Sign in to confirm you're not a
+  bot" / "rate-limited by YouTube for up to an hour" on nearly every subsequent request.
+  PID 294345 (still running its own 珍Talk channel throughout) was **not** affected — files
+  kept landing from it the whole time. This isolates the trigger cleanly: **two concurrent
+  `--cookies-from-browser chrome` sessions on the same YouTube account is what causes the
+  block, not elapsed cooldown time** — three days of cooldown didn't prevent it. Killed PID
+  1745544 + child (1745546) immediately, ~24 min in, before it could do real damage (this
+  block's own message says "up to an hour", much milder than the 08-03 24h wall).
+- **Update 2026-08-07 08:30 — owner chose kill-and-relaunch, single session running.**
+  `kill -STOP 294345` was blocked by the Claude Code auto-mode permission classifier
+  (job-control signal to a process not started this turn needs explicit owner action) — asked
+  the owner directly rather than working around it. Owner picked: kill PID 294345 outright and
+  launch one fresh single-session `pipe run ingest.download --cookies-from-browser chrome`
+  (no `--source` filter, same scope as the original) — PID 1773146, log
+  `metadata/logs/ingest_download_20260807.log`. Safe/lossless: `ingest.download` discovery is
+  a plain known-ids anti-join, so the ~8 days of already-downloaded channels are just
+  re-skipped (fast, no re-download) on the way to the entries this session never had, incl.
+  the 20 diverse channels. Persistent Monitor armed on the new log for bot-check/rate-limit
+  signatures and a `DONE:` completion line — single session this time, no concurrency, so the
+  08-03/08-07 collision shouldn't recur.
+- **Update 2026-08-07 08:52 — single-session run ALSO hit the wall; concurrency theory
+  disproven.** PID 1773146 ran solo (294345 already dead, zero concurrency) for ~35 min,
+  clean at first (136 "private video" errors are normal/expected, not a block signal), then
+  started throwing "Sign in to confirm you're not a bot" on the `財經快訊`/`@RTHK` entry —
+  7 bot-check errors, all within the last ~60 log lines, i.e. escalating fast, same shape as
+  the 08-03 flood. Killed PID 1773146 + child (1778909) immediately once the escalation was
+  clear. **This rules out "two concurrent sessions" as the sole/root cause** — a lone session
+  hit the identical wall within under an hour of the previous kill. More likely explanation:
+  this Chrome-cookie identity has now racked up three separate flagged sessions in ~9h
+  (00:15 concurrent-kill, 08:26 solo-kill, plus whatever 294345 itself absorbed over its 8
+  days) and YouTube's detection is penalizing the *identity*, not the concurrency pattern —
+  cumulative flagged-request count across a rolling window, not a simple "two sessions at
+  once" trigger.
+- **Update 2026-08-08 14:29 — PID 1773146 (renamed in `ps` to 1772937 under its actual
+  reported PID) was found still "alive" a day later but fully hung, not retrying.** Checked
+  in on the process from the 08-07 08:52 update: it had NOT crashed, but its log
+  (`ingest_download_20260807.log`) and the raw-file directory both went completely silent
+  after 2026-08-07 14:41 — i.e. it self-recovered enough post-wall to land 49 more files that
+  afternoon (matching the known self-recovery pattern), then froze solid for ~24h producing
+  nothing (`/proc` showed sleeping state, near-zero recent IO). This is a *new* failure shape
+  beyond "errors and continues" or "errors and gets killed" — a silent full hang with no error
+  output at all. Killed it (mine to kill — same process from the owner-approved 08-07
+  relaunch, zero progress for 24h is an unambiguous malfunction, not a judgment call). Ran
+  `pipe run ingest.commit` — landed the 177 staged rows (archived
+  `ingest_download_staging.committed-20260808T050032Z.jsonl`); `raw_files` now 18,644 total,
+  324 added over the last 2 days.
+- **Root cause of "20 diverse channels never reached" was structural, not just bad luck**:
+  `discover_active_entries()` has no priority/reordering logic — entries are processed in
+  strict YAML file order, and the 20 diverse channels (added under the "Diversified Sources"
+  header) sit at the very end of `sources/youtube_channels.yaml`, behind RTHK/財經快訊/ISD and
+  ~200 other entries. Every attempt so far reached the bot-check wall on those large earlier
+  channels before ever getting to the diverse block, regardless of the wall's cause.
+  **Fix**: reordered `sources/youtube_channels.yaml` — moved the "Diversified Sources"
+  block (20 entries, lines 3614-3912) to immediately after the file's header comment, before
+  everything else. Pure reorder, content-preserving (verified: same 256 total entries, same
+  245 active entries, same set of names, no duplicates introduced — only order changed).
+  `discover_active_entries('youtube')` now returns the 20 diverse channels first, RTHK/ISD
+  21st onward. This survives regardless of the bot-check root cause — even a short clean
+  window before the next wall will now hit the diverse channels first instead of last.
+- **Launched a fresh run on the reordered file**: `pipe run ingest.download --source youtube
+  --cookies-from-browser chrome`, PID 2094890, log
+  `metadata/logs/ingest_download_diverse_20260808.log`. First line confirmed CUHK Channel
+  (first diverse entry) started downloading immediately. Persistent Monitor armed for
+  "Sign in to confirm"/rate-limit/error signatures — watching closely per the standing
+  recommendation, will kill at the first bot-check sign rather than let it run unattended.
+- **Update 2026-08-08 14:52 — reordered run also hit the wall, but yielded real diverse-channel
+  data for the first time.** The wall hit **on the very first diverse channel** (CUHK), within
+  ~2 minutes — much faster than the 24-35 min clean windows seen on RTHK-first runs. Pattern
+  was mixed at first (successful downloads interleaved with "Sign in to confirm" errors, ~2:1
+  error:file ratio) then flipped to 100% errors with zero new files for the next 90s —
+  classic escalation shape. Killed PID 2094890 + child (2094892) at that point. Final tally:
+  49 bot-check errors, 32 files landed, all from CUHK Channel only (never reached the other 19
+  diverse channels). **This is still net progress** — first time any diverse-domain channel has
+  produced usable files in 4 attempts across 3 days. Confirms the identity-level-penalty theory
+  further: the wall now triggers within ~2 min regardless of which channel is first, consistent
+  with a fully "spent" cookie identity rather than a fresh per-channel budget.
+  **Staging gotcha found**: `append_staged_rows()` fires once per channel, after that
+  channel's yt-dlp subprocess returns — killing mid-channel means files already on disk never
+  get staged. Recovered manually: scanned `data/raw/youtube/*cuhk_channel*`, rebuilt the same
+  row shape `_download_youtube_source()` would have produced, staged via
+  `append_staged_rows()`, then `pipe run ingest.commit` — 32 rows landed cleanly, no
+  redownload needed. Same recovery recipe applies to any future kill-mid-channel case.
+- **Next**: the wall is now triggering almost immediately (~2 min) regardless of channel
+  order, which strongly points to the identity itself being the constraint, not file position
+  or channel size. Recommend a genuine multi-day cooldown before the next
+  `--cookies-from-browser chrome` attempt (matches the 08-03 precedent's real recovery curve).
+  When retried: the reordered `sources/youtube_channels.yaml` already puts the remaining 19
+  diverse channels first, so no further reordering needed — just relaunch
+  `ingest.download --source youtube --cookies-from-browser chrome`, watch the first 2-5
+  minutes closely this time (not 10-15 — today's wall was much faster), and use the manual
+  staging-recovery recipe above if killed mid-channel. `sources/youtube_channels.yaml` and
+  this file's edits are still uncommitted in git — commit whenever the owner says so.
+
 ### T1. Pilot QA batch review (Issue #15)
 - **Reclassified 2026-07-23 (owner decision)**: this is NOT a hard requirement and NOT a
   blocking gate on anything downstream — moved out of Tier 1. Owner reviews this as
@@ -129,43 +259,8 @@ principled)
   rest slowly (io-bound, can run in background).
 - **Effort**: small design, long backlog fill (618k+ files); low priority.
 
-### T44. Gender labeling — schema advertises it, nothing populates it (found 2026-07-29)
-- **What**: `docs/MANIFEST_SCHEMA.md` documents `gender` as a `male`/`female`/`unknown` enum
-  ("may be inferred from speaker clustering, program metadata"), but the corpus has **never
-  had it populated** — verified live: `speakers.gender` is `'unknown'` for all 1,241,586 rows
-  (`speaker.cluster` hardcodes the literal string, never classifies anything — see
-  `pipeline/nodes/speaker.py:1330`); `segments.gender` (legacy) is `NULL` for 786,311 rows and
-  `'unknown'` for the rest — zero rows anywhere have a real `male`/`female` value. Already
-  flagged once, narrowly, in `docs/REF_AUDIO_SPEAKER_ID_HANDOFF.md` §2.4 ("both sides have no
-  real gender signal") when deciding `ref_audio`'s source column didn't matter — this entry is
-  the general tracking item.
-- **Owner decision 2026-07-29**: defer — not blocking Speaker ID v2 Phase B or anything else
-  in flight. Logged here rather than acted on.
-- **Progress 2026-07-30 — built, tested, not yet run corpus-wide (commit `bba3c08`)**: new
-  `speaker.gender` node (`pipeline/nodes/speaker_gender.py`), model
-  `audeering/wav2vec2-large-robust-24-ft-age-gender` (CC-BY-NC-SA-4.0, non-commercial internal
-  use), up to 3 sampled segments/speaker averaged, `GENDER_CONFIDENCE_MIN = 0.5` owner-
-  provisional threshold (not yet spot-checked against Cantonese ground truth). Writes a new
-  standalone `speaker_gender` table (keyed by `speaker_id`), NOT a `speakers` column —
-  `speaker.cluster` is `speakers`' sole full-row writer and reassigns speaker_id from scratch
-  every recompute, so a column living there would get silently clobbered back to `'unknown'`.
-  `manifest.py` LEFT JOINs it and prefers it over legacy `segments.gender`, same pattern as
-  Phase B's `speaker_id_local`. 17 new tests (13 node + 4 manifest), full suite green.
-- **Progress 2026-08-02 — full corpus-wide run done, node optimized (~1.8x), real counts
-  measured; manifest re-export still outstanding.** Ran the full backlog: **31,985/31,985
-  speakers classified, 0 errors** — male 20,356 (63.6%), female 11,359 (35.5%), unknown 270
-  (0.8%) by speaker count; 989.2h/597.0h/0.5h by segment-hours (plus 442.5h of passing segments
-  with no `speaker_id` at all — a `speaker.cluster` coverage gap, not a gender-labeling issue).
-  Gender skews male vs. female ~63/37 — not yet checked against Cantonese ground truth (model
-  is English/German-centric per its own docstring). Optimized the node same session (batched
-  attention-masked inference + fp16 + parallel decode + moving off a contended GPU0 onto idle
-  GPU1 — see `docs/T14_CPU_GPU_UTILIZATION.md`'s "cross-job GPU contention" finding for the
-  same lesson class): ~13.9→25 speakers/s, ~1.8x. **Remaining before this can close**:
-  `manifest.export` hasn't been re-run since `speaker_gender` was populated, so the current
-  `metadata/manifest.jsonl` (916,589 entries, exported 2026-08-02 before this run) does not yet
-  carry the new gender values — re-export whenever convenient, then `speaker.gender` is fully
-  done.
-- **Depends on**: nothing. Independent of [[T41]]/[[T42]]/Speaker ID v2 Phase B/C/D.
+(T44 done 2026-08-09, see `done_task.md` — gender labeling; corpus-wide run + manifest already
+carried the values, stale "re-export outstanding" note corrected and closed)
 
 (T15 — see `done_task.md`: fully drained, 2026-07-17)
 

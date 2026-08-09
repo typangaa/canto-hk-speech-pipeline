@@ -5,6 +5,53 @@
 > pass) to keep this file to the recent working window — same rotation `PROGRESS.md` uses.
 > Full history is in `DECISIONS.md`, chronological, nothing lost.
 
+### T44. Gender labeling — schema advertises it, nothing populates it — done 2026-08-09
+
+- **What**: `docs/MANIFEST_SCHEMA.md` documents `gender` as a `male`/`female`/`unknown` enum
+  ("may be inferred from speaker clustering, program metadata"), but the corpus had **never
+  had it populated** — verified live (2026-07-29): `speakers.gender` was `'unknown'` for all
+  1,241,586 rows (`speaker.cluster` hardcodes the literal string, never classifies anything —
+  see `pipeline/nodes/speaker.py:1330`); `segments.gender` (legacy) was `NULL` for 786,311 rows
+  and `'unknown'` for the rest — zero rows anywhere had a real `male`/`female` value. Already
+  flagged once, narrowly, in `docs/REF_AUDIO_SPEAKER_ID_HANDOFF.md` §2.4 ("both sides have no
+  real gender signal") when deciding `ref_audio`'s source column didn't matter.
+- **Owner decision 2026-07-29**: defer — not blocking Speaker ID v2 Phase B or anything else
+  in flight. Logged rather than acted on.
+- **Built 2026-07-30 (commit `bba3c08`)**: new `speaker.gender` node
+  (`pipeline/nodes/speaker_gender.py`), model
+  `audeering/wav2vec2-large-robust-24-ft-age-gender` (CC-BY-NC-SA-4.0, non-commercial internal
+  use), up to 3 sampled segments/speaker averaged, `GENDER_CONFIDENCE_MIN = 0.5` owner-
+  provisional threshold (not spot-checked against Cantonese ground truth). Writes a new
+  standalone `speaker_gender` table (keyed by `speaker_id`), NOT a `speakers` column —
+  `speaker.cluster` is `speakers`' sole full-row writer and reassigns speaker_id from scratch
+  every recompute, so a column living there would get silently clobbered back to `'unknown'`.
+  `manifest.py` LEFT JOINs it and prefers it over legacy `segments.gender`, same pattern as
+  Phase B's `speaker_id_local`. 17 new tests (13 node + 4 manifest), full suite green.
+- **Corpus-wide run + node optimization, 2026-08-02**: **31,985/31,985 speakers classified, 0
+  errors** — male 20,356 (63.6%), female 11,359 (35.5%), unknown 270 (0.8%) by speaker count;
+  989.2h/597.0h/0.5h by segment-hours (plus 442.5h of passing segments with no `speaker_id` at
+  all — a `speaker.cluster` coverage gap, not a gender-labeling issue). Gender skews male vs.
+  female ~63/37 — not checked against Cantonese ground truth (model is English/German-centric
+  per its own docstring). Optimized the node same session (batched attention-masked inference +
+  fp16 + parallel decode + moving off a contended GPU0 onto idle GPU1 — see
+  `docs/T14_CPU_GPU_UTILIZATION.md`'s "cross-job GPU contention" finding for the same lesson
+  class): ~13.9→25 speakers/s, ~1.8x.
+- **Closed 2026-08-09 — manifest already carried the gender values; a stale note said
+  otherwise.** A mid-session note on 2026-08-02 assumed the `manifest.export` logged at
+  11:51-11:53 that day was the one that produced the current `metadata/manifest.jsonl` — but
+  that export ran *before* `speaker_gender` finished populating (12:46-13:22 the same day, per
+  `speaker_gender.created_at`), while the file's actual mtime is 14:27, ~65 min after
+  population finished — a second, unlogged `manifest.export` run must have produced the file
+  actually on disk. Verified live 2026-08-09: sampled 200k manifest rows show real
+  `male`/`female` values (not all `unknown`) at a ratio consistent with `speaker_gender`;
+  spot-checked 2 random `speaker_gender` rows (`spk_010303`→male, `spk_025160`→male) against
+  their manifest entries — both match. No re-export was needed.
+- **Lesson**: don't trust a same-day file mtime vs. a logged run's end time as proof of
+  which run produced a file — an unlogged rerun (e.g. run manually outside the tracked
+  monitor script) can silently supersede it. Verify against the file's actual content instead.
+
+---
+
 ### T45. ASR hallucination bypasses language filters — English audio passes as verified Cantonese — done 2026-07-30
 
 - **Full write-up**: `DECISIONS.md` 2026-07-30 ("T41 second listening round..." discovery entry
