@@ -1,0 +1,143 @@
+# Internet Archive (archive.org) — Third-Party RTHK Mirror Sources
+#
+# Usage: pipe run ingest.download --source archive_org
+# This file is read by pipeline/nodes/ingest_download.py's discover_active_entries().
+#
+# Schema: like other sources/*.yaml, but files are addressed by archive.org
+# `identifier` (the slug in https://archive.org/details/{identifier}) instead of
+# `url`/`rss_url`. type: "archive_org" — downloaded via
+# pipeline.nodes.ingest_download._download_archive_org_source(), which:
+#   1. GETs https://archive.org/metadata/{identifier} for the file listing
+#   2. skips the item entirely if "is_dark" is true (access-restricted/DMCA'd)
+#   3. downloads every audio-like file at https://archive.org/download/{identifier}/{name}
+#      directly over HTTP — no yt-dlp, no YouTube bot-check exposure at all.
+#
+# Verify an identifier before adding it:
+#   curl -s "https://archive.org/metadata/{identifier}" | python3 -m json.tool | head -30
+#   (check "is_dark" is absent/false, and "files" contains .m4a/.mp3/.flac/.wav entries)
+#
+# Status values: active | paused | done | skip | evaluate
+#
+# ── Why this source category ──
+# All 301 entries across rthk/youtube/hktv/radio/audiobook/gov/drama/edu sources go
+# through yt-dlp against YouTube. T47 (see pending_task.md) found YouTube's bot-check
+# is a cumulative penalty against the cookies-from-browser identity itself, not
+# per-channel — meaning every YouTube-sourced entry in this project shares the same
+# single point of failure. archive.org mirrors of the same RTHK broadcast content
+# sidestep that entirely: plain HTTP GET, no cookies, no bot-check, no shared identity
+# risk with the YouTube path.
+#
+# ── Provenance / rights caution (IMPORTANT — read before setting status: active) ──
+# These items were researched online 2026-08-10 and are THIRD-PARTY uploads of RTHK
+# broadcast recordings (uploader is not RTHK itself), with no `licenseurl`/`rights`
+# metadata set on any of them — legal status is genuinely ambiguous, unlike the
+# project's existing YouTube-sourced RTHK content (uploaded by RTHK's own official
+# channels). This project already treats YouTube-hosted RTHK content as an acceptable
+# public-broadcaster source; whether that same reasoning extends to an unofficial
+# third-party archive.org mirror is a judgment call for the project owner, not
+# something this file's existence should imply is pre-approved. Left at status:
+# "evaluate" (per corpus-sources skill, evaluate is NOT a download gate — it will be
+# downloaded like active on the next `ingest.download --source archive_org` run).
+# Do not bulk-run this source without deciding that provenance question first.
+#
+# One item found during research, "RTHK_HKConnection" (鏗鏘集 1978-2025 archive), is
+# already `is_dark: true` (access-restricted / likely takedown) as of 2026-08-10 —
+# deliberately NOT included below. Don't re-add it without checking is_dark again.
+
+sources:
+  - name: "守下留情 (SeeSaw) — archive.org mirror"
+    identifier: "RTHK_Radio1_seesaw"
+    type: "archive_org"
+    source: "archive_org"
+    language: "yue"
+    domain: "talk_show"
+    style: "casual"
+    priority: "high"
+    estimated_hours: 2600
+    status: "evaluate"
+    notes: >
+      VERIFIED (2026-08-10): is_dark=false, 1319 audio-like files (.m4a), sample filename
+      pattern rthk1_YYYYMMDD_2000-2200.m4a implies ~2h episodes -> a very large potential
+      volume, far more than needed for this corpus's 100-500h target. RTHK Radio 1 talk
+      show, previously noted in podcast_sources.yaml as having NO podcast RSS feed
+      ("守下留情 → No podcast feed. Download via YouTube") — this is the first non-YouTube
+      access path found for this show. CAUTION: no license/rights metadata (see file
+      header) — confirm provenance decision before activating. If activated, strongly
+      consider capping via --limit rather than a full bulk pull given the volume.
+
+  - name: "港台講台 — archive.org mirror"
+    identifier: "news_about_rthk"
+    type: "archive_org"
+    source: "archive_org"
+    language: "yue"
+    domain: "news"
+    style: "formal"
+    priority: "medium"
+    estimated_hours: 170
+    status: "evaluate"
+    notes: >
+      VERIFIED (2026-08-10): is_dark=false, 167 audio-like files (.m4a). RTHK news/talk
+      program. CAUTION: no license/rights metadata (see file header) — confirm
+      provenance decision before activating.
+
+  - name: "古今風雲人物 — archive.org mirror"
+    identifier: "RTHK_Radio1_People"
+    type: "archive_org"
+    source: "archive_org"
+    language: "yue"
+    domain: "documentary"
+    style: "interview"
+    priority: "medium"
+    estimated_hours: 68
+    status: "evaluate"
+    notes: >
+      VERIFIED (2026-08-10): is_dark=false, 68 audio-like files (.m4a). RTHK Radio 1
+      historical-figures interview program. CAUTION: no license/rights metadata (see
+      file header) — confirm provenance decision before activating.
+
+  - name: "自己人 — archive.org mirror"
+    identifier: "RTHK_Radio2_wearefamily"
+    type: "archive_org"
+    source: "archive_org"
+    language: "yue"
+    domain: "talk_show"
+    style: "casual"
+    priority: "medium"
+    estimated_hours: 75
+    status: "evaluate"
+    notes: >
+      VERIFIED (2026-08-10): is_dark=false, 75 audio-like files (.m4a). RTHK Radio 2
+      talk show. CAUTION: no license/rights metadata (see file header) — confirm
+      provenance decision before activating.
+
+  - name: "旅遊樂園 — archive.org mirror"
+    identifier: "worlddiscovery"
+    type: "archive_org"
+    source: "archive_org"
+    language: "yue"
+    domain: "lifestyle"
+    style: "casual"
+    priority: "low"
+    estimated_hours: 34
+    status: "evaluate"
+    notes: >
+      VERIFIED (2026-08-10): is_dark=false, 34 audio-like files (mixed .mp3/.m4a). RTHK
+      travel/lifestyle show. Small volume. CAUTION: no license/rights metadata (see file
+      header) — confirm provenance decision before activating.
+
+  - name: "音樂情人 — archive.org mirror"
+    identifier: "RTHK_Radio1_musiclover"
+    type: "archive_org"
+    source: "archive_org"
+    language: "yue"
+    domain: "music"
+    style: "casual"
+    priority: "low"
+    estimated_hours: 10
+    status: "evaluate"
+    notes: >
+      VERIFIED (2026-08-10): is_dark=false, only 10 audio-like files (.mp3) — small
+      volume. Music-request show — EXTRA CAUTION: likely heavy BGM/song content under
+      DJ talk segments, same filter-yield risk already documented for
+      sources/drama_sources.yaml (BGM/SFX under dialogue commonly suppresses DNSMOS).
+      Low priority given both the volume and this risk.

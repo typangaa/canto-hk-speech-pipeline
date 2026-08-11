@@ -1,7 +1,8 @@
 """
 pipeline/nodes/ingest_download.py
 ingest.download DAG node — download audio for all registered SOURCE_FILES sources
-(rthk/youtube/podcast/hktv/radio/audiobook/gov/drama/edu, 2026-07-20 expansion).
+(rthk/youtube/podcast/hktv/radio/audiobook/gov/drama/edu, 2026-07-20 expansion;
+archive_org, 2026-08-10 addition — see sources/archive_org_sources.yaml header).
 
 Policy (2026-07-04, DECISIONS.md "Storage format policy FINALIZED after
 external research"): keep the native bestaudio/RSS-enclosure container
@@ -97,6 +98,10 @@ SOURCE_FILES = {
     "gov": SOURCES_DIR / "gov_sources.yaml",
     "drama": SOURCES_DIR / "drama_sources.yaml",
     "edu": SOURCES_DIR / "edu_sources.yaml",
+    # 2026-08-10 addition (see sources/archive_org_sources.yaml header): plain HTTP
+    # against archive.org, no yt-dlp/YouTube involved at all -- immune to the
+    # cookies-from-browser-identity bot-check wall documented in pending_task.md T47.
+    "archive_org": SOURCES_DIR / "archive_org_sources.yaml",
 }
 
 # Native container extensions this node can produce (RSS enclosures + yt-dlp
@@ -460,6 +465,111 @@ def _download_youtube_source(
 
 
 # ---------------------------------------------------------------------------
+# archive.org download (archive_org) — native container, no ffmpeg conversion.
+# Plain HTTP against archive.org's metadata + download endpoints, no yt-dlp, no
+# YouTube, no cookies -- see sources/archive_org_sources.yaml header for why.
+# ---------------------------------------------------------------------------
+
+ARCHIVE_ORG_AUDIO_EXTS = (".mp3", ".m4a", ".flac", ".wav", ".ogg", ".mp4")
+
+
+def _download_archive_org_source(
+    entry: dict, known_ids: set[str], args: argparse.Namespace,
+) -> list[dict]:
+    identifier = entry.get("identifier")
+    if not identifier:
+        log.warning(f"Skipping {entry['name']}: no identifier")
+        return []
+
+    source = entry.get("source", "archive_org")
+    out_dir = RAW_DIR / source
+
+    log.info(f"Fetching archive.org metadata: {entry['name']} -> {identifier}")
+    try:
+        resp = requests.get(
+            f"https://archive.org/metadata/{identifier}", timeout=30,
+            headers={"User-Agent": "canto-hk-speech-pipeline/0.1"},
+        )
+        resp.raise_for_status()
+        meta = resp.json()
+    except Exception as exc:
+        log.warning(f"archive.org metadata fetch failed, skipping {entry['name']}: {exc}")
+        return []
+
+    if meta.get("is_dark"):
+        log.warning(f"archive.org item is dark (access-restricted), skipping {entry['name']}: {identifier}")
+        return []
+
+    audio_files = sorted(
+        (f for f in meta.get("files", []) if f.get("name", "").lower().endswith(ARCHIVE_ORG_AUDIO_EXTS)),
+        key=lambda f: f.get("name", ""),
+    )
+    if not audio_files:
+        log.warning(f"No audio files found in archive.org item: {identifier}")
+        return []
+
+    program_slug = _slugify(entry["name"])
+    out_rows: list[dict] = []
+    considered = 0
+    for f in audio_files:
+        fname = f["name"]
+        raw_id = hashlib.md5(f"{identifier}/{fname}".encode()).hexdigest()[:8]
+        if raw_id in known_ids:
+            continue
+        if args.limit and considered >= args.limit:
+            log.info(f"Reached --limit {args.limit}, stopping")
+            break
+        considered += 1
+
+        date_match = re.search(r"(20\d{6})", fname)
+        pub_date = date_match.group(1) if date_match else "unknown"
+        ext = Path(fname).suffix or ".mp3"
+        raw_path = out_dir / f"{pub_date}_{program_slug}_{raw_id}{ext}"
+
+        if raw_path.exists():
+            known_ids.add(raw_id)
+            continue
+        if args.dry_run:
+            log.info(f"[DRY-RUN] would download (native, no convert): {raw_path.name}")
+            continue
+
+        file_url = f"https://archive.org/download/{identifier}/{fname}"
+        log.info(f"Downloading (native container): {file_url}")
+        try:
+            r = requests.get(file_url, stream=True, timeout=180,
+                              headers={"User-Agent": "canto-hk-speech-pipeline/0.1"})
+            r.raise_for_status()
+            out_dir.mkdir(parents=True, exist_ok=True)
+            with open(raw_path, "wb") as out_f:
+                for chunk in r.iter_content(65536):
+                    out_f.write(chunk)
+        except Exception as exc:
+            log.error(f"download failed {file_url}: {exc}")
+            raw_path.unlink(missing_ok=True)
+            continue
+
+        out_rows.append({
+            "raw_id": raw_id,
+            "wav_path": str(raw_path),
+            "source_url": file_url,
+            "title": fname,
+            "pub_date": pub_date,
+            "program": entry["name"],
+            "source": source,
+            "domain": entry.get("domain", ""),
+            "style": entry.get("style", ""),
+            "language": entry.get("language", "yue"),
+            "duration_sec": None,   # filled in by ingest.probe (ffprobe)
+            "sample_rate": None,    # filled in by ingest.probe (ffprobe)
+            "downloaded_at": date.today().isoformat(),
+        })
+        known_ids.add(raw_id)
+        time.sleep(1)  # polite pacing against archive.org
+
+    return out_rows
+
+
+# ---------------------------------------------------------------------------
 # Supervisor
 # ---------------------------------------------------------------------------
 
@@ -498,6 +608,8 @@ async def run_ingest_download(
                 rows = _download_rss_source(entry, known_ids, args)
             elif entry_type in ("channel", "playlist", "search"):
                 rows = _download_youtube_source(entry, known_ids, args)
+            elif entry_type == "archive_org":
+                rows = _download_archive_org_source(entry, known_ids, args)
             else:
                 log.info(f"Unknown type '{entry_type}' for {entry['name']}, skipping")
                 rows = []

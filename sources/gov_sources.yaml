@@ -55,6 +55,20 @@
     appears to trigger specifically on this channel's bulk enumeration, not on isolated
     requests or other channels tried the same session. Do not retry without a longer cooldown
     (hours+) and start with --limit on a small batch, not a full bulk run.
+    LEGCO WEBCAST API RESEARCH (2026-08-10): found the official OData API —
+    https://app.legco.gov.hk/wcod/odata/VArchiveMeeting (+ VLiveMeeting, VMeetingInfo),
+    JSON/XML, documented at legco.gov.hk/en/open-legco/open-data/webcast-api.html. Queried
+    live: returns MeetingID/MeetName/MeetDate/thumbnail/link fields per meeting, but NO
+    direct media/HLS URL field — only a "link" back to a JS-rendered SPA player page
+    (webcast.legco.gov.hk/public/{lang}/SearchResult?MeetingID=...) that presumably fetches
+    its HLS manifest via a client-side JS call. yt-dlp's generic extractor cannot find it
+    (no static <video>/embed to parse — confirmed via `yt-dlp --simulate` against a
+    SearchResult URL, "Unsupported URL"). Guessed common VOD path patterns
+    (vod/{y}/{m}/{MeetingID}/playlist.m3u8 etc.) — all 302 to a generic notfound.html, no hit.
+    BLOCKED without a headless-browser network trace (Selenium/Playwright) to capture the
+    real manifest request, or a direct answer from enquiry@legco.gov.hk (the API docs page's
+    listed contact) about the actual media endpoint. Not attempted further this session —
+    do not re-guess URL patterns blindly, either get network-trace tooling or email LegCo.
 
 - name: "Information Services Department (ISD) HKSAR"
   url: "https://www.youtube.com/@isdgovhk"

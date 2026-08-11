@@ -1935,6 +1935,87 @@ sources:
       original drama adaptations. Broadcast-standard HK Cantonese with excellent actor
       diversity including female leads. Verify feed is active and accessible.
 
+  # ──────────────────────────────────────────────
+  # Independent / RTHK Podcasts — sourced from sources/hk_cantonese_podcasts.json
+  # research dump (2026-08-10), RSS reachability verified via curl this session.
+  # ──────────────────────────────────────────────
+
+  - name: "考飲考食 (All About Food, RTHK)"
+    rss_url: "https://podcast.rthk.hk/podcast/allaboutfood.xml"
+    source: "rthk"
+    language: "yue"
+    domain: "lifestyle"
+    style: "casual"
+    priority: "high"
+    estimated_hours: 20
+    status: "evaluate"
+    notes: >
+      VERIFIED RSS (2026-08-10, HTTP 200 text/xml). Official RTHK food/lifestyle podcast,
+      1-2 hosts, casual register. Not previously in this file.
+
+  - name: "投資新世代 (Investment New Generation, RTHK)"
+    rss_url: "https://podcast.rthk.hk/podcast/radio1_invest2.xml"
+    source: "rthk"
+    language: "yue"
+    domain: "news"
+    style: "formal"
+    priority: "medium"
+    estimated_hours: 20
+    status: "evaluate"
+    notes: >
+      VERIFIED RSS (2026-08-10, HTTP 200 text/xml). Official RTHK Radio 1 investment/finance
+      program. Formal-register financial Cantonese. Not previously in this file.
+
+  - name: "今日一齊講廣東話啦！Cantonese Podcast"
+    rss_url: "https://feed.firstory.me/rss/user/ckt9rdgh723iy0956cqw6wv7f"
+    source: "independent"
+    language: "yue"
+    domain: "vlog"
+    style: "casual"
+    priority: "medium"
+    estimated_hours: 10
+    status: "evaluate"
+    notes: >
+      VERIFIED RSS (2026-08-10, HTTP 200 application/rss+xml). Single speaker (YY), casual
+      conversational HK Cantonese about daily life/travel/immigration. Firstory-hosted,
+      weekly. Single-speaker source — useful for volume, not for speaker-count diversity.
+
+  - name: "Chit-Chat Chill 唞下啦! (Cantocast.FM)"
+    rss_url: "https://www.spreaker.com/show/4628613/episodes/feed"
+    source: "independent"
+    language: "yue"
+    domain: "talk_show"
+    style: "casual"
+    priority: "low"
+    estimated_hours: 10
+    status: "evaluate"
+    notes: >
+      VERIFIED RSS via iTunes Lookup API resolution (2026-08-10, HTTP 200). iTunes lists this
+      as season 3 under the subtitle "美國廣東話節目" (a US-based Cantonese show) — CAUTION:
+      spot-check a 2-3 episode listen test before promoting past evaluate. Constraint #1
+      (CLAUDE.md) rejects overseas-accented Cantonese; do not activate without confirming
+      hosts speak HK-native Cantonese, not diaspora-accented.
+
+# Rejected candidates from the same research dump (not added — reason noted for future
+# reference, do not re-research these without new information):
+#   Cantonese News with Tsubasa    — RSS host unreachable (curl: connection failed, 2026-08-10)
+#   90後簡單生活 / 廣東話練功房 / 學識開咪 — Spotify-only, no public RSS feed exists
+#   廣東話Podcast (Rebecca and Hugo) — SoundOn page, no working RSS found
+#   Flo 女人同學會                  — RedCircle page, no working RSS found
+#   花沙 (Havana)                   — delisted from Apple Podcasts (iTunes Lookup: 0 results)
+#   粵拼大解析                      — Medium blog, not an audio feed
+#   自學香港廣東話(給華語人士)       — Apple ID in source dump actually resolves to an
+#                                    unrelated Taiwan-focused show ("TAIWAN廣東話研究社");
+#                                    data-quality mismatch in the source dump, skipped
+#   反斗英語                        — English-language content, not Cantonese
+#   舊時香港                        — Patreon-hosted, paywalled
+#   思人故事                        — RSS URL never identified in the source dump
+#   守下留情                        — no podcast RSS; mirrored on archive.org instead, see
+#                                    sources/archive_org_sources.yaml
+#   Sparksine / HKcropcircle / SBS Cantonese / Whatsuuup / 沒有牆的世界 / 議事論事 /
+#   凝聚香港 / 香港故事 / 講東講西 / 自由風自由PHONE / 開卷樂 / 晨早新聞天地(rss.xml
+#   alias) — already present above under a different entry name
+
 # Applied by `pipe run ingest.download` (pipeline/nodes/ingest_download.py).
 # Policy (2026-07-04, DECISIONS.md "Storage format policy FINALIZED"): podcast RSS
 # enclosures (typically MP3) are saved AS-IS, no ffmpeg conversion — re-encoding an
