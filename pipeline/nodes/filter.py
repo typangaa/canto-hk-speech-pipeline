@@ -457,16 +457,20 @@ async def run_filter_acoustic(
     conn=None,
     n_workers: int = 4,
     threads_per_worker: int = 4,
-    # TODO(2026-08-01): batch_size=8 is far below catalog.py's UPSERT_BULK_THRESHOLD
-    # (2000) -- upsert_rows()/record_batch() in worker_loop below run inline on the
-    # asyncio event loop, and at N=8 that write measured ~46ms vs ~45ms at N=2000+
-    # (i.e. no faster in absolute terms, but at 8 rows/batch it fires ~15x/s at this
-    # node's throughput, which the same 2026-08-01 investigation estimated could
-    # freeze the single event loop thread ~69% of wall-clock -- a strong candidate
-    # explanation for T17's "8->16 workers, no throughput gain" finding, unverified
-    # end-to-end. Not changed here (pregate.snr's identical pattern got the batch_size
-    # bump instead, see run_pregate_snr) -- re-benchmark this node's own throughput
-    # before changing its default. See docs/T14_CPU_GPU_UTILIZATION.md.
+    # batch_size is the IPC dispatch chunk size (items per send_task/read_message
+    # round-trip to a worker subprocess) -- kept small deliberately, NOT bumped to
+    # match UPSERT_BULK_THRESHOLD. Confirmed 2026-08-10 (isolated write-path
+    # benchmark, see docs/T14_CPU_GPU_UTILIZATION.md): the actual DB-write cost at
+    # batch_size=8 was the bottleneck this TODO originally suspected (97.4% of
+    # wall-clock spent with the event loop frozen mid-write vs 8.0% once writes are
+    # batched at 2000 rows -- ~15.4x throughput in the isolated write benchmark).
+    # But raising batch_size ITSELF would also 250x the per-worker compute batch
+    # (2000 DNSMOS calls before one read_message() returns), risking the 180s IPC
+    # timeout below at this node's ~5/s-per-worker CPU throughput. Fixed the same
+    # way as asr.transcribe's equivalent bug (see run_asr_transcribe's
+    # flush_pending): buffer filters_acoustic/task_runs rows across multiple
+    # completed IPC batches and flush in bulk at FLUSH_THRESHOLD, leaving this
+    # dispatch batch_size untouched.
     batch_size: int = 8,
     limit: int | None = None,
     gpu_ids: list[int] | None = None,
@@ -487,7 +491,7 @@ async def run_filter_acoustic(
     — CPU worker scaling hit a throughput wall, see DECISIONS.md 2026-07-14).
     Requires onnxruntime-gpu installed and CUDAExecutionProvider available."""
     from pipeline.catalog.catalog import connect, upsert_rows
-    from pipeline.orchestrator.journal import new_run_id, record_batch
+    from pipeline.orchestrator.journal import new_run_id
     from pipeline.orchestrator.pools import PoolRegistry
     from pipeline.orchestrator.worker import spawn_worker
 
@@ -545,6 +549,24 @@ async def run_filter_acoustic(
     errors = 0
     t0 = time.time()
 
+    # Buffered write (2026-08-10, T14 lever #1 -- see batch_size's docstring comment
+    # above): accumulate rows across multiple completed IPC batches, flush in bulk
+    # once >= FLUSH_THRESHOLD (matches catalog.py's UPSERT_BULK_THRESHOLD) rather than
+    # writing every 8-item batch immediately. Mirrors run_asr_transcribe's flush_pending.
+    FLUSH_THRESHOLD = 2_000
+    pending_results: list[dict] = []
+    pending_runs: list[dict] = []
+
+    def flush_pending(force: bool = False) -> None:
+        if not force and len(pending_results) < FLUSH_THRESHOLD:
+            return
+        if pending_results:
+            upsert_rows(conn, "filters_acoustic", pending_results, ["id"])
+            pending_results.clear()
+        if pending_runs:
+            upsert_rows(conn, "task_runs", pending_runs, ["run_id", "node", "item_id"])
+            pending_runs.clear()
+
     async def worker_loop(pool_name: str, handle) -> None:
         nonlocal processed, errors
         pool = registry.get(pool_name)
@@ -580,12 +602,19 @@ async def run_filter_acoustic(
                 log.warning(f"{pool_name}: {len(skipped_rows)} unreadable segment(s): "
                             f"{[r['id'] for r in skipped_rows][:5]}")
 
-            upsert_rows(conn, "filters_acoustic", out_rows + skipped_rows, ["id"])
-            record_batch(conn, run_id, "filter.acoustic", [r["id"] for r in out_rows], "ok",
-                         metrics=result.get("metrics"))
-            if skipped_rows:
-                record_batch(conn, run_id, "filter.acoustic", [r["id"] for r in skipped_rows],
-                             "error", error="unreadable audio file")
+            metrics = result.get("metrics")
+            pending_results.extend(out_rows + skipped_rows)
+            pending_runs.extend(
+                {"run_id": run_id, "node": "filter.acoustic", "item_id": r["id"], "status": "ok",
+                 "started": None, "finished": None, "error": None, "metrics": metrics}
+                for r in out_rows
+            )
+            pending_runs.extend(
+                {"run_id": run_id, "node": "filter.acoustic", "item_id": r["id"], "status": "error",
+                 "started": None, "finished": None, "error": "unreadable audio file", "metrics": None}
+                for r in skipped_rows
+            )
+            flush_pending()
 
             processed += len(out_rows) + len(skipped_rows)
             errors += len(skipped_rows)
@@ -597,6 +626,7 @@ async def run_filter_acoustic(
     await asyncio.gather(*(
         worker_loop(pool_name, handles[pool_name]) for pool_name in pool_names
     ))
+    flush_pending(force=True)
 
     for handle in handles.values():
         await handle.shutdown()

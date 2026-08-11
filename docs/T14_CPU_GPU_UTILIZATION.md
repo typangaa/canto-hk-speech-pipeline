@@ -144,13 +144,28 @@ writing every 64-item GPU batch immediately — this was independently found to 
 `asr.transcribe`'s asymmetric/bursty GPU0/GPU1 utilization (whichever model's batch finishes
 first stalls the other via the frozen shared event loop).
 
-**NOT fixed — the one clearly open, actionable item from this whole thread**:
-`filter.acoustic`'s own `batch_size=8` default (`pipeline/nodes/filter.py`) is *even further*
-below the threshold and, by the same math (~45.9ms/batch at N=8, ~15 batch-completions/s at
-~120/s throughput ⇒ an estimated ~69% of wall-clock frozen), is a strong candidate for having
-been the real cause of T17's original "`--workers 8→16`, no throughput gain" finding. A dated
-`TODO` comment marks this in the code; no benchmark or fix has been done yet — see
-[Pending](#-pending--open-items) below.
+**`filter.acoustic`'s own `batch_size=8` default — benchmarked and fixed 2026-08-10.**
+Backlog was 0 at benchmark time (nothing left to process), so instead of an end-to-end run
+this replicated `worker_loop`'s exact write pattern (N=4 concurrent asyncio tasks doing sync
+`upsert_rows()`/`record_batch()` calls against the real catalog, synthetic ids, cleaned up
+after) with a concurrent 5ms heartbeat coroutine measuring how much wall-clock the event loop
+spent frozen mid-write. First attempt (5,000 total rows / 4 workers = 1,250/worker) was flawed
+— even the "bulk" trial never reached 2,000 rows per `upsert_rows()` call, so both trials
+silently used the slow `executemany()` path. Corrected to 24,000 rows (6,000/worker, exactly
+three full 2,000-row bulk calls): **batch_size=8 → 124.4 rows/s, 97.4% of wall-clock with the
+event loop frozen mid-write; batch_size=2000 (write-buffer only) → 1,916.6 rows/s, 8.0%
+starvation — a ~15.4× write-throughput difference**, confirming the TODO's ~69%-frozen estimate
+was, if anything, conservative.
+
+**Fixed the same way as `asr.transcribe`** (not by raising `batch_size` itself — that's also
+the per-worker IPC dispatch chunk size, and 2000 DNSMOS calls before one `read_message()`
+return would risk the 180s IPC timeout at this node's ~5/s-per-worker CPU throughput): added a
+`flush_pending()` buffer in `run_filter_acoustic` that accumulates `filters_acoustic`/
+`task_runs` rows across multiple completed IPC batches and flushes in bulk at 2,000 (plus a
+forced final flush), leaving the dispatch `batch_size=8` untouched. `pipeline/nodes/filter.py`,
+79 existing filter tests pass. **Not yet re-verified end-to-end against a real backlog** (none
+was available at fix time) — do that the next time `filter.acoustic` has real work queued,
+before trusting the isolated benchmark's exact throughput number in production.
 
 ### `pregate.snr` GPU port
 Same subprocess-worker-pool architecture as `filter.acoustic`'s 2026-07-14 T17 GPU offload
@@ -263,23 +278,22 @@ worker-startup transient).
 
 None of these block corpus growth — they're all throughput/engineering-cleanup, Tier 3.
 
-1. **`filter.acoustic`'s `batch_size=8` default** — flagged with a dated TODO in
-   `pipeline/nodes/filter.py`, never benchmarked against the same `UPSERT_BULK_THRESHOLD`
-   cliff that was fixed for `pregate.snr`/`asr.transcribe`. Cheapest next step in this whole
-   thread — same fix shape already proven twice.
-2. **`chain_runner.py`'s `--devices` forwarding gap for round 9 (`filter.acoustic`)** — never
+(`filter.acoustic`'s `batch_size=8` default — benchmarked + fixed 2026-08-10, see above. Not
+yet re-verified end-to-end against a real backlog; do that before fully trusting it.)
+
+1. **`chain_runner.py`'s `--devices` forwarding gap for round 9 (`filter.acoustic`)** — never
    patched (see Lever 3 above); currently worked around by hand per-session when it matters.
-3. **CUDA MPS experiment** — whether enabling `nvidia-cuda-mps-control` reduces per-switch
+2. **CUDA MPS experiment** — whether enabling `nvidia-cuda-mps-control` reduces per-switch
    overhead for concurrent GPU processes sharing one device (relevant to short ~18ms kernels).
    Deferred pending an idle GPU (enabling MPS's `EXCLUSIVE_PROCESS` mode needs no attached
    clients, and every GPU has been busy with a live backlog job each time this was revisited).
-4. **Qwen3-ASR's naive static batching** — a batched `.transcribe()` call blocks until the
+3. **Qwen3-ASR's naive static batching** — a batched `.transcribe()` call blocks until the
    longest sequence in the batch finishes; every shorter item pads/idles. Architectural
    limitation of the current serving approach (no continuous/dynamic batching, vLLM/TGI-style).
    Fixing properly means replacing `Qwen3ASRModel.transcribe()`'s batching with a
    continuous-batching-capable serving layer — a much larger change, explicitly out of scope
    for this thread.
-5. **`label.suite`'s OSD (overlap-detection) batching — investigated, explicitly rejected as
+4. **`label.suite`'s OSD (overlap-detection) batching — investigated, explicitly rejected as
    currently scoped, real fix identified as a bigger deferred rewrite.** `pyannote/
    segmentation-3.0`'s `PyanNet` uses a bidirectional LSTM with no `pack_padded_sequence`/
    masking, so naive zero-padded batching would let the backward pass see padding —
@@ -296,7 +310,7 @@ None of these block corpus growth — they're all throughput/engineering-cleanup
    (2) define + implement aggregation, (3) full `speaker.cluster`-style recompute, (4)
    sanity-check against the 17 `not_single_speaker` + 198 `verified` `calibration_review` rows
    and current Tier A/B counts before trusting corpus-wide.
-6. **`label.suite`'s `--prefetch` double-buffer — implemented + protocol-smoke-tested, never
+5. **`label.suite`'s `--prefetch` double-buffer — implemented + protocol-smoke-tested, never
    exercised at real corpus scale.** Ported the same double-buffer pattern already proven in
    `asr.transcribe`/`align.chars` (decode of batch N+1 overlaps GPU compute of batch N).
    Smoke-tested via a standalone `spawn_worker` script (bypassing the catalog, since the real
@@ -304,7 +318,7 @@ None of these block corpus growth — they're all throughput/engineering-cleanup
    correct task_id matching, sane lang/overlap/music values, no deadlock. **Needs a real
    throughput measurement** the next time a fresh `label.suite` backlog lands (e.g. after the
    next `segment.vad_cut`/`segment.diarize` pass) — compare against the ~64-66/s solo baseline.
-7. **Cantonese-specific Silero VAD tuning** (`threshold` 0.5→0.40-0.45, `speech_pad_ms`
+6. **Cantonese-specific Silero VAD tuning** (`threshold` 0.5→0.40-0.45, `speech_pad_ms`
    unset→200-250, `min_silence_duration_ms` 300→400-500) — changes actual segmentation
    *output* (unlike everything else in this doc, which is pure performance), so needs
    validation before flipping the corpus-wide default: (a) make the three values configurable

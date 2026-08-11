@@ -150,6 +150,21 @@ via manifest.export)
   minutes closely this time (not 10-15 — today's wall was much faster), and use the manual
   staging-recovery recipe above if killed mid-channel. `sources/youtube_channels.yaml` and
   this file's edits are still uncommitted in git — commit whenever the owner says so.
+- **2026-08-10**: since every existing source (rthk/youtube/hktv/radio/audiobook/gov/drama/edu)
+  ultimately downloads via yt-dlp against YouTube, T47's bot-check wall is a single point of
+  failure for the whole project's ingest, not just the diverse-channel batch. Added a genuinely
+  independent path: new `archive_org` source type (`pipeline/nodes/ingest_download.py`,
+  `sources/archive_org_sources.yaml`) — plain HTTP against archive.org's metadata/download
+  endpoints, no yt-dlp/cookies/YouTube involved at all. 6 verified RTHK third-party-mirror
+  candidates found (`status: evaluate`), notably "守下留情" (1,319 files, previously had no
+  podcast RSS access point either). End-to-end tested (live 6-file download + cleanup, node
+  code committed `3fddd44`). **Owner decision still needed before bulk-activating**: these are
+  third-party uploads with no license/rights metadata, unlike the project's existing
+  YouTube-sourced RTHK content (official channels) — see the file's header for the full
+  caution. Also merged 4 new verified podcast RSS entries (already `status: evaluate`, no
+  decision needed, picked up automatically). LegCo's official webcast OData API was
+  researched but found to not expose a usable media URL (JS SPA player) — documented as a
+  blocked lead in `sources/gov_sources.yaml`, not implemented.
 
 ### T1. Pilot QA batch review (Issue #15)
 - **Reclassified 2026-07-23 (owner decision)**: this is NOT a hard requirement and NOT a
@@ -269,22 +284,23 @@ carried the values, stale "re-export outstanding" note corrected and closed)
   entry had grown to ~800 lines across many sessions; the doc has the complete problem
   statement, every shipped fix (chain_runner/colive/GPU ports/UPSERT_BULK_THRESHOLD batch-write
   fix/oversubscription fixes), and every finding, with dates and measured numbers preserved.
+  (`filter.acoustic`'s `batch_size=8` default done 2026-08-10, see `docs/T14_CPU_GPU_UTILIZATION.md`
+  — isolated write-path benchmark confirmed the ~15.4x cliff, fixed via the same buffered-flush
+  pattern as `asr.transcribe`. Not yet re-verified end-to-end against a real backlog — do that
+  the next time this node has real work queued, before fully trusting it.)
 - **Still open (Tier 3, not a blocker)** — see the doc's "Pending / open items" section for
   full detail on each:
-  1. `filter.acoustic`'s `batch_size=8` default — never benchmarked against the same
-     `UPSERT_BULK_THRESHOLD` cliff already fixed for `pregate.snr`/`asr.transcribe`. Cheapest
-     next step in this whole thread.
-  2. `chain_runner.py`'s `--devices` forwarding gap for round 9 (`filter.acoustic`) — never
+  1. `chain_runner.py`'s `--devices` forwarding gap for round 9 (`filter.acoustic`) — never
      patched, worked around by hand per-session.
-  3. CUDA MPS experiment — deferred pending an idle GPU.
-  4. Qwen3-ASR's naive static batching (blocks on longest sequence in a batch) — architectural,
+  2. CUDA MPS experiment — deferred pending an idle GPU.
+  3. Qwen3-ASR's naive static batching (blocks on longest sequence in a batch) — architectural,
      needs a continuous-batching-capable serving layer, out of scope for this thread.
-  5. `label.suite` OSD batching — investigated, real fix is a bigger deferred sliding-window
+  4. `label.suite` OSD batching — investigated, real fix is a bigger deferred sliding-window
      rewrite (changes `overlap_ratio` for every labeled segment, needs re-validation against
      `quality_tier`'s A/B split before trusting corpus-wide).
-  6. `label.suite`'s `--prefetch` double-buffer — implemented + protocol-smoke-tested, never
+  5. `label.suite`'s `--prefetch` double-buffer — implemented + protocol-smoke-tested, never
      exercised at real corpus scale (needs a fresh backlog to measure against).
-  7. Cantonese-specific Silero VAD tuning (`threshold`/`speech_pad_ms`/
+  6. Cantonese-specific Silero VAD tuning (`threshold`/`speech_pad_ms`/
      `min_silence_duration_ms`) — changes segmentation output, needs validation before flipping
      the corpus-wide default. Low urgency, `vad_cut`'s backlog is fully drained.
 
