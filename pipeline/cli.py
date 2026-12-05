@@ -661,7 +661,7 @@ async def _run_many_adapt_rebalance_segments(args: argparse.Namespace, conn) -> 
     from pipeline.nodes.rebalance import run_rebalance_copy
     return await run_rebalance_copy(
         conn=conn, workers=args.workers, batch_size=args.batch,
-        batch_gb=args.batch_gb, limit=args.limit,
+        batch_gb=args.batch_gb, limit=args.limit, source_prefix=args.source_prefix,
     )
 
 
@@ -832,6 +832,7 @@ def cmd_run_rebalance_segments(args: argparse.Namespace) -> int:
             batch_size=args.batch,
             batch_gb=args.batch_gb,
             limit=args.limit,
+            source_prefix=args.source_prefix,
         ))
     print(f"\nDone: {result}")
     return 0
@@ -1421,7 +1422,7 @@ def main() -> int:
     p_run_reingest = run_sub.add_parser("recover.reingest_pending", help="one-time (2026-07-12): re-admit orphan_segments pending_delete rows into segments for a fresh pass through the current 3-model ASR pipeline, instead of deleting")
     p_run_reingest.add_argument("--limit", type=int, default=None)
     p_run_reingest.set_defaults(func=cmd_run_reingest_pending)
-    p_run_rebalance = run_sub.add_parser("rebalance.segments", help="P5-C: spread segments across the 3-way Drive2/3/4 shard (CPU+IO); --delete-verified reclaims space for already-verified migrations")
+    p_run_rebalance = run_sub.add_parser("rebalance.segments", help="spread/evacuate segments across the disk shard defined in storage_layout.yaml (CPU+IO); --delete-verified reclaims space for already-verified migrations")
     p_run_rebalance.add_argument("--workers", type=int, default=8)
     p_run_rebalance.add_argument("--batch", type=int, default=200, help="items per catalog-commit batch")
     p_run_rebalance.add_argument("--batch-gb", type=float, default=None,
@@ -1429,6 +1430,10 @@ def main() -> int:
     p_run_rebalance.add_argument("--limit", type=int, default=None)
     p_run_rebalance.add_argument("--delete-verified", action="store_true",
                                   help="delete original file for already-verified migrations instead of copying")
+    p_run_rebalance.add_argument("--source-prefix", type=str, default=None,
+                                  help="restrict discovery to segments whose current audio_path starts with "
+                                       "this prefix, e.g. /mnt/Drive4/canto/segments — required after a "
+                                       "shard_roots/n_shards change, see pipeline/nodes/rebalance.py docstring")
     p_run_rebalance.set_defaults(func=cmd_run_rebalance_segments)
     p_run_asr = run_sub.add_parser(
         "asr.transcribe",

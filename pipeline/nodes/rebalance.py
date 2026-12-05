@@ -32,6 +32,19 @@ reviewed (same shape as raw_flac.py's P5-B design):
 Usage:
     python -m pipeline.cli run rebalance.segments [--limit N] [--batch-gb G] [--workers N]
     python -m pipeline.cli run rebalance.segments --delete-verified [--limit N]
+
+--source-prefix (2026-09-07, Drive4 evacuation): restricts the copy-pass
+discovery to segments whose CURRENT audio_path starts with the given prefix,
+e.g. `--source-prefix /mnt/Drive4/canto/segments`. Without it, discovery is
+"every segment id not yet in segment_shard_migrations" — fine for the
+original one-time 3-way rollout, but WRONG for a later shard-count change
+(e.g. 3-way -> 2-way after retiring a drive): the ~1.46M segments written
+directly-sharded since P5-C were never recorded in segment_shard_migrations
+(they never needed migrating), so an unscoped rerun would treat all of them
+as unmigrated and recompute a fresh shard_index() target for every single
+one under the NEW shard count — needlessly re-copying nearly the whole
+corpus instead of just the drive being evacuated. Always pass
+--source-prefix when shrinking/reassigning shard_roots.
 """
 
 from __future__ import annotations
@@ -63,6 +76,28 @@ DISCOVER_SQL = """
     ORDER BY s.id
 """
 
+DISCOVER_SQL_PREFIX = """
+    SELECT s.id, s.audio_path, s.raw_id, s.source
+    FROM segments s
+    LEFT JOIN segment_shard_migrations m ON s.id = m.id
+    WHERE s.audio_path LIKE ?
+      AND (m.id IS NULL OR m.migrated_at IS NOT NULL)
+    ORDER BY s.id
+"""
+# The plain anti-join (s.id NOT IN segment_shard_migrations) used by the
+# unscoped DISCOVER_SQL is wrong here: a segment fully migrated+finalized
+# under a PREVIOUS shard scheme (migrated_at IS NOT NULL — e.g. the P5-C
+# rollout's "already_in_place" rows, which never physically moved because
+# they already sat on their then-correct shard) would be permanently
+# invisible to a later re-run under a NEW scheme, even though its
+# audio_path still matches the prefix being evacuated. Re-including
+# migrated_at IS NOT NULL rows lets upsert_rows() (INSERT OR REPLACE)
+# overwrite that stale completed record and cycle them through copy ->
+# delete-verified again. Only genuinely in-flight rows (a
+# segment_shard_migrations row exists with migrated_at IS NULL — copied,
+# awaiting --delete-verified) are excluded, so a re-run of the copy pass
+# doesn't redundantly re-copy something already sitting at its new_path.
+
 DELETE_VERIFIED_SQL = """
     SELECT id, old_path, new_path
     FROM segment_shard_migrations
@@ -80,12 +115,18 @@ def _target(seg_id: str, audio_path: str, raw_id: str | None, source: str) -> tu
     return idx, new_path
 
 
-def discover_copy(conn) -> list[tuple]:
+def discover_copy(conn, source_prefix: str | None = None) -> list[tuple]:
     """Return (id, old_path, new_path, target_shard) for segments not yet
     migrated, EXCLUDING already-in-place rows (those are recorded immediately
     in the copy pass, without a physical copy, so they never show up here on
-    a re-run)."""
-    rows = conn.execute(DISCOVER_SQL).fetchall()
+    a re-run). source_prefix: restrict to segments whose CURRENT audio_path
+    starts with this (a LIKE prefix, '%' appended automatically) — see the
+    module docstring's --source-prefix note for why this matters after a
+    shard-count change."""
+    if source_prefix:
+        rows = conn.execute(DISCOVER_SQL_PREFIX, [source_prefix.rstrip("/") + "/%"]).fetchall()
+    else:
+        rows = conn.execute(DISCOVER_SQL).fetchall()
     out = []
     for seg_id, audio_path, raw_id, source in rows:
         idx, new_path = _target(seg_id, audio_path, raw_id, source)
@@ -170,16 +211,18 @@ async def run_rebalance_copy(
     batch_size: int = 200,
     batch_gb: float | None = None,
     limit: int | None = None,
+    source_prefix: str | None = None,
 ) -> dict:
     """conn: optional pre-opened DuckDB connection (or cursor) — pass one when
     running alongside other nodes under `pipe run-many` (see filter.py's
     run_filter_acoustic docstring for the rationale). Defaults to a fresh
-    self-managed connect() for standalone `pipe run rebalance.segments` usage."""
+    self-managed connect() for standalone `pipe run rebalance.segments` usage.
+    source_prefix: see module docstring's --source-prefix note."""
     from pipeline.catalog.catalog import connect, upsert_rows
     from pipeline.orchestrator.journal import new_run_id, record_batch
 
     conn = conn or connect()
-    rows = discover_copy(conn)
+    rows = discover_copy(conn, source_prefix=source_prefix)
 
     already_in_place = [r for r in rows if r[1] == r[2]]
     to_copy = [r for r in rows if r[1] != r[2]]
@@ -352,16 +395,21 @@ def main() -> int:
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--delete-verified", action="store_true",
                      help="delete original file for already-verified migrations instead of copying")
+    ap.add_argument("--source-prefix", type=str, default=None,
+                     help="restrict discovery to segments whose current audio_path starts with "
+                          "this prefix, e.g. /mnt/Drive4/canto/segments — required after a "
+                          "shard_roots/n_shards change, see module docstring")
     args = ap.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     if args.delete_verified:
-        result = run_rebalance_delete_verified(limit=args.limit)
+        result = asyncio.run(run_rebalance_delete_verified(limit=args.limit))
     else:
         result = asyncio.run(run_rebalance_copy(
             workers=args.workers, batch_size=args.batch,
             batch_gb=args.batch_gb, limit=args.limit,
+            source_prefix=args.source_prefix,
         ))
     print(f"\nDone: {result}")
     return 0

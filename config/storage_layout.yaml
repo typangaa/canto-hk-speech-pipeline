@@ -2,12 +2,15 @@
 # Downstream code should import config/storage_layout.py (wrapper) rather than
 # hardcoding paths. Symlinks in data/ are legacy; new code reads this file.
 #
-# Drive map (post §3 Phase A+B, 2026-07-02 — see docs/archive/PIPELINE_REARCHITECTURE_PLAN.md §3 執行結果):
+# Drive map (post Drive4 evacuation, 2026-09-07 — see DECISIONS.md 2026-09-07):
 #   nvme0n1  ext4  /             hot: repo, metadata, nvme cache (+ canto-tts training, temp-parked)
-#   sdb1     ext4  /mnt/Drive2   warm: raw corpus (transient — delete after segment)
-#   sdd1     ext4  /mnt/Drive4   warm: filtered + segments (working corpus)
+#   sdb1     ext4  /mnt/Drive2   warm: raw corpus (transient) + segments shard 0
+#   sdd1     ext4  /mnt/Drive4   RETIRED from the pipeline — reassigned to owner's company work.
+#                                Was: filtered + segments shard 2 (843G pre-P5-C legacy backlog).
+#                                All canto/segments files evacuated to Drive2/Drive3 via
+#                                `rebalance.segments --source-prefix /mnt/Drive4/canto/segments`.
 #   sda1     NTFS  /mnt/Drive1   cold: personal archive (Windows share)
-#   sdc1     ext4  /mnt/Drive3   warm: segments shard 1 (P5-C, 2026-07-06)
+#   sdc1     ext4  /mnt/Drive3   warm: segments shard 1
 #
 # Raw policy: TRANSIENT — delete raw source after segment+label pass is complete.
 # Never publish raw audio / source URLs / reconstruction recipe (zero-risk policy).
@@ -32,21 +35,32 @@ storage:
   raw_rthk: /mnt/Drive2/canto-corpus/data/raw/rthk
   raw_podcast: /mnt/Drive2/canto-corpus/data/raw/podcast
 
-  # ── Warm tier: Drive4 ext4 (sdd1, 1.8T) — working corpus ────────────────
+  # ── Drive4 (sdd1, 1.8T) — RETIRED from the pipeline, 2026-09-07 ─────────
+  # Reassigned to the owner's company work. Do not write canto data here.
   drive4: /mnt/Drive4
 
-  # Filtered audio (post Stage 5 DNSMOS gate)
-  filtered_root: /mnt/Drive4/canto/filtered
+  # segments_root — STILL LIVE despite the name: pipeline/nodes/segment.py
+  # imports it at module load (SEGMENTS_ROOT constant) for two things (a)
+  # segment.diarize's legacy-sidecar reuse lookup
+  # `{segments_root}/{source}/{stem}_segments.jsonl` (10,674 files, 618M,
+  # written by the retired scripts/03_segment.py) and (b)
+  # recover_orphans.discover()'s flat-dir orphan-WAV scan. 2026-09-07: the
+  # 10,674 sidecar jsonl files were checksum-verified-copied off Drive4 to a
+  # dedicated (non-sharded — these are lookup-only, not real segment audio)
+  # location; DO NOT delete this key. recover_orphans.discover() will find 0
+  # orphan WAVs here going forward (this dir now holds sidecars only, no
+  # audio) — it was already Drive4-only-scoped pre-evacuation (a pre-existing
+  # gap: since P5-C 3-way sharding it never scanned Drive2/Drive3 shards for
+  # orphans either), so this isn't a new regression.
+  segments_root: /mnt/Drive3/canto/segments_legacy_sidecars
 
-  # Segments (Stage 3 output — the primary training-ready wavs)
-  # data/segments/ is a dir with per-source symlinks → Drive4 (all sources post Phase-A S6)
-  segments_root: /mnt/Drive4/canto/segments
-  segments_youtube: /mnt/Drive4/canto/segments/youtube
-  segments_podcast: /mnt/Drive4/canto/segments/podcast
-  segments_rthk: /mnt/Drive4/canto/segments/rthk
+  # Filtered audio (post Stage 5 DNSMOS gate) — unused (no code reference,
+  # directory never created); repointed off Drive4 for hygiene only.
+  filtered_root: /mnt/Drive3/canto/filtered
 
   # Label store (Stage 11+ unified labels; id-keyed; written by build_label_store.py)
-  labels_store: /mnt/Drive4/canto/labels
+  # — unused (no code reference, directory never created); repointed off Drive4.
+  labels_store: /mnt/Drive3/canto/labels
 
   # ── Cold tier: Drive1 NTFS (sda1, 1.9T) — personal archive ──────────────
   drive1: /mnt/Drive1
@@ -56,20 +70,22 @@ storage:
   drive3: /mnt/Drive3
 
 # Cross-disk sharding for the `segments` table (P5-C, 2026-07-06 — see
-# docs/REARCHITECTURE_IMPLEMENTATION_PLAN.md §8 P5-C). Shard key is
-# hash(coalesce(raw_id, id)) % n_shards (config/storage_layout.py: shard_index /
-# shard_root) — raw_id when the segment was cut by this pipeline, falling back to
-# the segment's own id for the 455,299 P0 legacy-imported rows that never got a
-# raw_id link. pipeline/nodes/segment.py's segment.vad_cut consults this for
-# every NEW segment write; pipeline/nodes/rebalance.py does the one-time
-# migration of pre-existing segments onto this layout.
+# docs/REARCHITECTURE_IMPLEMENTATION_PLAN.md §8 P5-C; shrunk 3-way -> 2-way,
+# 2026-09-07, see DECISIONS.md 2026-09-07 — Drive4 retired for company work).
+# Shard key is hash(coalesce(raw_id, id)) % n_shards (config/storage_layout.py:
+# shard_index / shard_root) — raw_id when the segment was cut by this
+# pipeline, falling back to the segment's own id for the 455,299 P0
+# legacy-imported rows that never got a raw_id link. pipeline/nodes/segment.py's
+# segment.vad_cut consults this for every NEW segment write;
+# pipeline/nodes/rebalance.py does the (one-time, or drive-evacuation) migration
+# of pre-existing segments onto this layout — pass --source-prefix when
+# migrating off a drive being dropped from shard_roots, see its docstring.
 sharding:
   enabled: true
-  n_shards: 3
+  n_shards: 2
   shard_roots:
-    - /mnt/Drive2/canto/segments   # shard 0 — space freed by P5-B raw WAV->FLAC transcode
-    - /mnt/Drive3/canto/segments   # shard 1 — was empty, now in use
-    - /mnt/Drive4/canto/segments   # shard 2 — pre-P5-C home of all 466,710 segments
+    - /mnt/Drive2/canto/segments   # shard 0
+    - /mnt/Drive3/canto/segments   # shard 1
 
 # Decoder cache config (decode-once fan-out)
 decode_cache:
