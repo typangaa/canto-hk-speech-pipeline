@@ -3308,3 +3308,93 @@ of the package) — deliberately not done automatically in this session; flagged
 to action via the `release.yml` workflow when convenient.
 
 **Depends on**: [[T32]], [[T36]] (same reprocess precedent).
+
+## 2026-09-07 — Drive4 retired from the pipeline: 3-way → 2-way segment sharding, evacuated for company use
+
+**Trigger**: owner needs Drive4 (sdd1, 1.8T, 90% full — 195G free) for company work, unrelated
+to this project. `/mnt/Drive4/Work` (952G) already held that company data; the rest of the
+90% was `/mnt/Drive4/canto/segments` (687G, 1,130,537 rows — 58.7% of the corpus), the P5-C
+3-way sharding rollout's original shard 2, still holding the entire pre-2026-07-06 legacy
+backlog plus every segment whose `hash(id) % 3` happened to land there since.
+
+**Decision (owner, via clarifying questions before any change)**: move all 687G off Drive4
+(none stays); split it across Drive2 (735G free) and Drive3 (1.2T free, most headroom);
+permanently drop Drive4 from the shard rotation going forward (`n_shards` 3→2, not a temporary
+parking); build a targeted reuse of the existing `rebalance.segments` node rather than a
+simple `rsync` + bulk `UPDATE` (safer — checksum-verified copy, atomic DB-repoint-then-delete,
+resumable) or a bare shard-count flip (would reshuffle the whole corpus, see below).
+
+**Why not just flip `n_shards` and rerun `rebalance.segments` unscoped**: that node's discovery
+is `s.id NOT IN (SELECT id FROM segment_shard_migrations)` — correct for the original one-time
+3-way rollout, but the ~1.46M segments written directly-sharded since P5-C never needed a
+`segment_shard_migrations` row (`segment.vad_cut` shards new writes at write time). An
+unscoped rerun after a shard-count change would treat every one of those 1.46M as "unmigrated"
+and recompute a fresh `shard_index()` target under the new modulo for each — needlessly
+re-copying nearly the whole corpus instead of just the 1.13M rows actually on Drive4. Added
+`--source-prefix` to `rebalance.segments` (`pipeline/nodes/rebalance.py`, `pipeline/cli.py`)
+to restrict discovery to segments whose *current* `audio_path` matches a prefix.
+
+**A second, subtler discovery bug found and fixed during testing**: even scoped by prefix, the
+plain anti-join still hid 156,162 rows — segments the *original* P5-C rollout had already
+recorded as `already_in_place` (they legitimately sat on their then-correct shard 2 and were
+never physically copied), permanently invisible to any later re-run because a
+`segment_shard_migrations` row already existed for them. Fixed the scoped query to
+`LEFT JOIN ... WHERE (m.id IS NULL OR m.migrated_at IS NOT NULL)` — re-including rows fully
+finalized under a *previous* scheme so `upsert_rows()` (`INSERT OR REPLACE`) can cycle them
+through copy → delete-verified again; only genuinely in-flight rows (copied, awaiting
+`--delete-verified`) stay excluded. This took discovery from 974,375 to the correct 1,130,537.
+
+**A third gap found only by tracing every `storage_layout.yaml` key before touching it**: two
+sidecar file classes live next to segment audio but are invisible to the `segments` table and
+therefore to `rebalance.segments` entirely —
+1. `{segments_root}/{source}/{stem}_segments.jsonl` (10,674 files, 618M) — legacy completion
+   markers from the retired `scripts/03_segment.py`, still read by `segment.diarize`'s
+   reuse-first pass and by `recover_orphans.discover()`'s flat-dir orphan-WAV scan
+   (`pipeline/nodes/segment.py`'s `SEGMENTS_ROOT` constant, imported at module load — an
+   in-session mistake briefly deleted this config key outright, believing it unused, which
+   broke `import pipeline.nodes.segment` for the whole pipeline; caught and restored within
+   the same turn, no process was affected).
+2. `<audio_path>.embed.npy` (902,694 files, 3.8G) — `speaker.embed`'s legacy-reuse sidecar,
+   path derived by convention (`Path(audio_path).with_suffix(".embed.npy")`) directly from the
+   now-repointed `audio_path`, so every one of them was stranded looking for a home under the
+   *old* Drive4 path. Not data loss (the authoritative embedding, once computed, lives in the
+   `speaker_embeddings` DB table) but would have caused silent GPU-recompute waste for the
+   227,834 migrated segments that don't have a `speaker_embeddings` row yet.
+
+**What actually ran** (all `.venv/bin/python3`, all checksum-verified, all logged under
+`metadata/logs/rebalance_drive4_evacuate_*_20260907.log`):
+1. `config/storage_layout.yaml`: `sharding.n_shards` 3→2, `shard_roots` → Drive2+Drive3 only;
+   `filtered_root`/`labels_store` (both dead — no code reference, directory never created)
+   moved off Drive4 for hygiene; `segments_root` repointed to a new consolidated
+   `/mnt/Drive3/canto/segments_legacy_sidecars/` after its contents were migrated (below).
+2. 50-segment smoke test (copy → delete-verified → manual DB/file spot-check →
+   `pipe catalog verify` 17/17) before committing to the full run.
+3. Full copy pass, `--source-prefix /mnt/Drive4/canto/segments --workers 16`: **1,130,487
+   processed, 1,130,487 verified, 0 failed**, ~91 files/s sustained, 15,364s (~4.3h),
+   `run_id=rebalance_segments_4414aa346c1d`.
+4. `--delete-verified`: **1,130,487 deleted, 0 errors**, `run_id=rebalance_segments_delete_acad437df739`
+   — repoints `segments.audio_path` and deletes the Drive4 original in one DB transaction per
+   row, delete only after commit.
+5. `*_segments.jsonl` sidecars: `rsync -a` + `rsync --checksum --dry-run` diff (empty = verified
+   identical) to `/mnt/Drive3/canto/segments_legacy_sidecars/`, then Drive4 originals deleted.
+6. `.embed.npy` sidecars: one-off script (`/tmp/.../migrate_embed_sidecars.py`, not committed —
+   throwaway) using the `segment_shard_migrations` old_path→new_path map already recorded by
+   step 3 to compute each sidecar's correct new home; copy + MD5 verify + delete-original per
+   file. **902,694 found, 0 unmatched, 902,694 copied, 902,694 verified, 902,694 deleted.**
+7. Final sweep found 328M of *phantom* usage on an otherwise-empty `/mnt/Drive4/canto/segments`
+   tree — not leftover data (`find -type f` returned 0, no process held an open handle) but
+   ext4 htree directory-block allocation that doesn't shrink on mass deletion (the `podcast`
+   and `youtube` per-source directories had briefly held hundreds of thousands of dirents at
+   peak). `rm -rf /mnt/Drive4/canto` reclaimed it — safe, confirmed empty first.
+
+**Result**: Drive4 90%→55% used (195G→834G free), fully vacated of canto data
+(`/mnt/Drive4/Work` untouched). Drive2 61%→79% (735G→400G free), Drive3 32%→52%
+(1.2T→838G free) — capacity was never tight on either side. `segments` table: 939,927 on
+Drive2 / 985,529 on Drive3 / 0 on Drive4, total unchanged at 1,925,456.
+`pipe catalog verify` 17/17 PASS before and after every phase.
+
+**Depends on**: the original P5-C 3-way rollout (`docs/REARCHITECTURE_IMPLEMENTATION_PLAN.md`
+§8) whose `rebalance.segments` node this reused. **Not done**: no code changes were made to
+`speaker.embed`/`segment.diarize`/`recover_orphans` themselves — this was a data + config
+migration only, using each node's existing path-resolution convention as the target, not a
+refactor of it.

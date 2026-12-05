@@ -165,6 +165,15 @@ via manifest.export)
   decision needed, picked up automatically). LegCo's official webcast OData API was
   researched but found to not expose a usable media URL (JS SPA player) — documented as a
   blocked lead in `sources/gov_sources.yaml`, not implemented.
+- **2026-09-07**: found (not investigated) — an `ingest.download --cookies-from-browser
+  chrome` run from 2026-08-11 (PID 2694741) got CUHK's 506 files cleanly (`ingest.commit`ed
+  same session) then hit a single `403 Forbidden` on HKUMed after only 60 files; log shows no
+  further activity since 2026-08-11 23:28 and the process is confirmed dead now (a month-old
+  gap, unrelated Drive4-evacuation session). Whether it stalled on the 403, crashed, or was
+  killed by a restart was never determined. HKUMed's partial 60 files were never
+  `ingest.commit`ed. **Before any retry**: run `ingest.commit` for the orphaned HKUMed staging
+  rows first (don't lose them), then investigate what actually happened before assuming a new
+  bot-check wall — see `docs/KNOWN_ISSUES.md`/PROGRESS.md 2026-09-07 for what's known so far.
 
 ### T1. Pilot QA batch review (Issue #15)
 - **Reclassified 2026-07-23 (owner decision)**: this is NOT a hard requirement and NOT a
