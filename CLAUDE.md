@@ -29,7 +29,7 @@ better than a table here would.
 ## Session habits
 
 Start by reading `PROGRESS.md` and `pending_task.md` — they carry state nothing else does.
-Beyond that, check what the task actually needs: `df -h /mnt/Drive{2,3,4}/` before anything
+Beyond that, check what the task actually needs: `df -h /mnt/Drive{2,3}/` before anything
 that writes segments, `nvidia-smi` before a GPU node, `pipe catalog verify` before and after
 anything that touches the catalog broadly.
 
@@ -45,6 +45,8 @@ For delegated subtasks, prefer `weir -c ~/.config/weir/weir.toml chat agy-gemini
 
 ## Hard constraints
 
+Repo location: moved 2026-12-06 to `/home/typangaa/Documents/cantonese-tts-project/canto-hk-speech-pipeline` (sibling `canto-g2p` at `../canto-g2p`). Old `~/Documents/canto-hk-speech-pipeline` paths are stale.
+
 Non-negotiable. Never override for a technical reason.
 
 1. **HK Cantonese only.** Reject audio that is primarily Mandarin, Guangzhou Cantonese, or
@@ -59,7 +61,7 @@ Non-negotiable. Never override for a technical reason.
    `docs/KNOWN_ISSUES.md`.
 
 4. **Absolute Linux paths only.** Raw under `/mnt/Drive2/canto-corpus/data/raw/`; segments
-   3-way sharded across `/mnt/Drive{2,3,4}/canto/segments/` via
+   2-way sharded across `/mnt/Drive{2,3}/canto/segments/` (Drive4 retired 2026-09-07) via
    `config/storage_layout.py:shard_index()` — never hand-pick a shard. No relative paths, no
    Windows-style paths (`/mnt/d/`, `/mnt/c/Users/`).
 
