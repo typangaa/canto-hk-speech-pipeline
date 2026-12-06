@@ -5,6 +5,31 @@
 > pass) to keep this file to the recent working window — same rotation `PROGRESS.md` uses.
 > Full history is in `DECISIONS.md`, chronological, nothing lost.
 
+### Drive4 evacuation — 3-way → 2-way segment sharding, freed for company use — done 2026-09-07
+
+- **What**: owner needed Drive4 (90% full) freed for unrelated company work. Moved all 687G /
+  1,130,537 segments off Drive4 (split ~50/50 to Drive2/Drive3 by the existing shard hash),
+  permanently dropped Drive4 from `storage_layout.yaml`'s `sharding` block (3-way → 2-way,
+  Drive2+Drive3 only for all future segment writes). Also relocated two sidecar classes the
+  `segments` table doesn't track and the migration tool therefore didn't touch on its own:
+  10,674 legacy `_segments.jsonl` completion markers (618M) and 902,694 `speaker.embed`
+  `.embed.npy` reuse sidecars (3.8G) — both stranded-path issues found by tracing every
+  `storage_layout.yaml` key's live code references before repointing anything.
+- **How**: reused the existing `rebalance.segments` node (P5-C's copy-verify-then-delete-
+  verified tool) rather than a bare `rsync`+SQL UPDATE — added a `--source-prefix` CLI flag
+  and fixed a discovery anti-join bug (found during testing) that would otherwise have hidden
+  156,162 rows migrated once already under the old 3-way scheme. Full technical narrative,
+  every command run, and every number: `DECISIONS.md` 2026-09-07.
+- **Result**: Drive4 90%→55% used (195G→834G free, `/mnt/Drive4/Work` untouched). Drive2
+  61%→79% (400G free), Drive3 32%→52% (838G free). `pipe catalog verify` 17/17 PASS
+  throughout — before, mid-way (50-segment smoke test), and after every phase. Zero data
+  loss, zero failed copies across ~2M+ files touched (segments + both sidecar classes).
+- **Near-incident, self-caught**: briefly deleted the `segments_root` storage-layout key
+  believing it unused; it's actually imported at module load by `pipeline/nodes/segment.py`,
+  so this broke `import pipeline.nodes.segment` (i.e. the whole pipeline) for one turn.
+  Caught immediately via the pipeline-node skill's checklist, restored, re-verified import —
+  no process was affected, no data touched in that window.
+
 ### T44. Gender labeling — schema advertises it, nothing populates it — done 2026-08-09
 
 - **What**: `docs/MANIFEST_SCHEMA.md` documents `gender` as a `male`/`female`/`unknown` enum
