@@ -2,6 +2,9 @@
 # Downstream code should import config/storage_layout.py (wrapper) rather than
 # hardcoding paths. Symlinks in data/ are legacy; new code reads this file.
 #
+# Repo moved 2026-12-06 from ~/Documents/canto-hk-speech-pipeline to
+# ~/Documents/cantonese-tts-project/canto-hk-speech-pipeline (canto-g2p moved alongside).
+#
 # Drive map (post Drive4 evacuation, 2026-09-07 — see DECISIONS.md 2026-09-07):
 #   nvme0n1  ext4  /             hot: repo, metadata, nvme cache (+ canto-tts training, temp-parked)
 #   sdb1     ext4  /mnt/Drive2   warm: raw corpus (transient) + segments shard 0
@@ -20,11 +23,11 @@ storage:
   nvme_root: /
 
   # Repo + working metadata stay on nvme (fast random read for training dataloaders)
-  repo: /home/typangaa/Documents/canto-hk-speech-pipeline
-  metadata: /home/typangaa/Documents/canto-hk-speech-pipeline/metadata
+  repo: /home/typangaa/Documents/cantonese-tts-project/canto-hk-speech-pipeline
+  metadata: /home/typangaa/Documents/cantonese-tts-project/canto-hk-speech-pipeline/metadata
 
   # NVMe decode cache: decode-once fan-out stores resampled variants here (LRU)
-  nvme_cache: /home/typangaa/Documents/canto-hk-speech-pipeline/.cache/decoded
+  nvme_cache: /home/typangaa/Documents/cantonese-tts-project/canto-hk-speech-pipeline/.cache/decoded
 
   # ── Warm tier: Drive2 ext4 (sdb1, 1.9T) — raw corpus ────────────────────
   drive2: /mnt/Drive2
@@ -89,6 +92,6 @@ sharding:
 
 # Decoder cache config (decode-once fan-out)
 decode_cache:
-  root: /home/typangaa/Documents/canto-hk-speech-pipeline/.cache/decoded
+  root: /home/typangaa/Documents/cantonese-tts-project/canto-hk-speech-pipeline/.cache/decoded
   max_gb: 200          # LRU eviction threshold (nvme has 594G free; leave headroom)
   sample_rates: [16000, 32000, 48000]   # variants pre-computed per clip

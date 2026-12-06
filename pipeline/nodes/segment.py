@@ -178,7 +178,7 @@ MAX_DUR = 20.0        # maximum valid segment duration (seconds)
 DEFAULT_MIN_SNR = 25.0     # 03b pregate SNR threshold (dB)
 DEFAULT_MIN_DNSMOS = 3.0   # 03b pregate DNSMOS ovrl_mos threshold
 
-# Segments root — from config/storage_layout.yaml: /mnt/Drive4/canto/segments
+# Segments root — from config/storage_layout.yaml: /mnt/Drive3/canto/segments_legacy_sidecars (sidecars only; shards live on Drive2/Drive3)
 # Per-source dirs: {SEGMENTS_ROOT}/{source}/
 import yaml as _yaml
 _STORAGE = _yaml.safe_load(

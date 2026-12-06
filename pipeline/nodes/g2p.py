@@ -49,7 +49,7 @@ Second deviation (library upgrade, not this node's choice): scripts/07_g2p.py
 reached into the private `_canto_hk_g2p.PyPipeline` and hand-resolved a data
 directory three parent levels up from `canto_hk_g2p.__file__` — a path that
 only resolves under the editable/source dev install this script was written
-against (~/Documents/canto-g2p). canto-hk-g2p is deliberately excluded from
+against (../canto-g2p). canto-hk-g2p is deliberately excluded from
 uv.lock (pyproject.toml: "install from source") and has since shipped a
 public `canto_hk_g2p.Pipeline` wrapper (now on PyPI, v1.9.0 as of 2026-07-19
 — see below — vs. whatever version originally produced manifest.jsonl's
@@ -65,7 +65,7 @@ behaviour changes between versions, outside this pipeline's control) — same
 constraint #8), not legacy-byte-match.
 
 Library upgrade to v1.9.0 (2026-07-19): reinstalled from
-~/Documents/canto-g2p (editable) after four releases (v1.6.0-v1.9.0) landed
+../canto-g2p (editable) after four releases (v1.6.0-v1.9.0) landed
 on top of the v1.5.0 this node was originally written against. Two changes
 made here as a direct result:
   1. v1.7.0/v1.7.1 corrected ~1,293 common polyphone mis-tie-breaks
@@ -96,7 +96,7 @@ migration guide — this node still has no use for `confidence`/`source`
 (same "calibration-UI feature, not a g2p-node concern" reasoning as
 `convert_candidates()` above), so they're discarded rather than threaded
 through. Reinstalled the editable package to pick up the matching version
-metadata (`uv pip install -e ~/Documents/canto-g2p` — the compiled extension
+metadata (`uv pip install -e ../canto-g2p` — the compiled extension
 and pyproject.toml version had already moved to 2.0.0, but the installed
 dist-info was stale at 1.9.0 until reinstall).
 
@@ -105,7 +105,7 @@ new 借音字 (phonetic-loan) alias layer corrects common sound-borrowing
 miswritings (e.g. 訓覺 -> fan3 gaau3, not 訓's own fan3 gok3) via a hand-curated
 canonical-word alias table resolved at build time; adds `source="variant_alias"`
 to the existing tuple shape, no unpack changes needed here. Reinstalled
-(`uv pip install -e ~/Documents/canto-g2p`) to refresh the dist-info version
+(`uv pip install -e ../canto-g2p`) to refresh the dist-info version
 metadata, same drift as the v2.0.0 note above. Same caveat as v1.7.0's
 polyphone-mis-tie-break fix: existing `g2p` rows (`provenance = 'g2p_node'`)
 are NOT automatically revisited by this node's anti-join discovery — a

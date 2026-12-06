@@ -3,7 +3,7 @@ Read-only accessor for storage_layout.yaml.
 Usage:
     from config.storage_layout import STORAGE, path
     raw = path("raw_youtube")          # → /mnt/Drive2/canto-corpus/data/raw/youtube
-    seg = path("segments_root")        # → /mnt/Drive4/canto/segments
+    seg = path("segments_root")        # → /mnt/Drive3/canto/segments_legacy_sidecars
 
 P5-C sharding (2026-07-06): shard_index()/shard_root() are the single source of
 truth for the segments hash-sharding scheme — both pipeline/nodes/segment.py
