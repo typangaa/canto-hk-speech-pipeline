@@ -1,5 +1,7 @@
 # canto-hk-speech-pipeline
 
+> **Archived (2026-12).** Development of this pipeline has moved into a private monorepo, and this repository is no longer maintained. The code here stays available under its Apache 2.0 licence as a read-only snapshot. No dataset or audio was ever published here, and none will be.
+
 A reproducible data pipeline for building a **Hong Kong Cantonese speech corpus** suitable for TTS model training. Processes publicly accessible audio sources through VAD, diarization, ASR transcription, human calibration, G2P romanisation, and speaker clustering to produce a structured JSONL manifest.
 
 > **The pipeline code is open source (Apache 2.0). The source audio and any derived dataset are NOT included in this repository.** See [Copyright & Data Licensing](#copyright--data-licensing) below.
